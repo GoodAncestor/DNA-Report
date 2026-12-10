@@ -2,10 +2,9 @@
 
 Base URL: `https://dna.goodancestor.com`
 
-The HTML surface (the upload page and the rendered reports) needs no
-credentials. The JSON surface does, and it is off entirely on any instance where
-no key has been configured — a request to it then returns `503`, not `401`, so
-"disabled" and "wrong key" never look the same.
+The public landing page and uploads do not require an account. Private queued
+reports have a report-specific credential for every format. The synchronous JSON
+API requires a partner key and returns `503` when no key has been configured.
 
 ## Authentication
 
@@ -15,8 +14,8 @@ Send the key as a header:
 X-API-Key: <your key>
 ```
 
-or as a query parameter, `?api_key=<your key>`, where a header is inconvenient
-(the Swagger UI uses this form).
+Query-string API keys are no longer accepted. In the browser, `/api/docs`
+loads the protected OpenAPI schema from the same origin using the header.
 
 Ask for JSON with either `Accept: application/json` or `?format=json`. Both
 select the same output; `format` is a **query parameter**, not a form field, which
@@ -54,54 +53,50 @@ presigned-upload route below.
 
 ### Compressed and large files
 
-Three steps, no key required on any of them:
+New uploads use scoped sessions. The browser uses multipart even for smaller
+compressed files. Keep upload tokens and report tokens out of logs.
 
-1. `POST /upload/sign` with `{"filename": "...", "size": <bytes>}` → returns
-   `{"key", "url", "expires_in"}`. The `url` is a presigned PUT valid 15 minutes.
-2. `PUT` the raw file bytes to that URL. This goes straight to object storage and
-   does not cross the CDN, which is what makes a compressed upload possible.
-3. `POST /analyze/r2` with `{"key": "<the key from step 1>"}` → the report.
+1. `POST /upload/multipart/create` with `filename`, exact integer `size` in bytes
+   and optional input metadata. Save `session_id`, `upload_token`, `part_size`
+   and `expires`. Sessions normally last 24 hours. The default cap is 4 GiB.
+2. `POST /upload/multipart/sign` with `session_id` and a batch of `parts`
+   (1-based integers). Authenticate this and all later session requests with
+   `X-Upload-Token`. PUT each part directly to the returned URL using exactly
+   the declared part length. The last part can be shorter. URLs last 15 minutes.
+3. `POST /upload/multipart/complete` with `session_id` and optional metadata and
+   notification preferences. The server verifies parts directly with storage.
+   The response includes `job_id`, `claim_url` and `report_token`.
+   Retrying completion after a network or queue failure returns the same job.
+4. Resume with `POST /upload/multipart/status`, which reports completed part
+   numbers, an assembled upload waiting for completion, or the existing claim.
+   `POST /upload/multipart/cancel` cancels a session before it has been queued.
 
-Over 64 MB, step 1 answers `413` and you need the multipart flow
-(`/upload/multipart/create`, `/sign`, `/complete`), which returns a `job_id`
-instead of a report. Parts are PUT to presigned URLs on
-`*.r2.cloudflarestorage.com`, so compressed content is fine at any size — it
-never crosses the CDN edge that refuses it. Verified with an 82.9 MB `.vcf.gz`.
-
-Poll `GET /result/{job_id}`: `202` while it is still running, `200` with the
-report when it is done. The job id is the only credential on that URL — anyone
-holding it can read the report.
-
-Two other answers are possible and both are final, so stop polling on either:
-`500` when the job failed outright (the body names the recorded error) and `504`
-when it has gone so long without producing a report that it is treated as never
-coming. Neither is a transient state to retry through.
+For single-request PUTs up to 64 MiB, `POST /upload/sign` returns the same
+session fields and the one presigned `url`. Complete it via `POST /analyze/r2`
+with `session_id` and `X-Upload-Token`. Both paths are asynchronous.
+Older object-key and upload-ID request bodies no longer finalize uploads.
 
 ### Getting the report as data
 
-The same claim link serves three formats, all written by the worker in one pass
-from one analysis — so the JSON and the page can never disagree about a genome:
+Give a browser the full private `claim_url`, including its fragment. The
+browser exchanges that secret for a cookie scoped to the report. The report page
+can copy the original link or revoke access. Existing valid legacy links still
+work through their retention window.
 
-| Request | You get |
+For programmatic reads send `X-Report-Token` with `GET /result/{job_id}`.
+Request HTML, `?format=json`, or `?format=md`. The API key does not grant access
+to reports. `DELETE /result/{job_id}` with the report token revokes access
+without changing object retention. Ordinary results expire after 30 days.
+
+| Status | Meaning |
 |---|---|
-| `GET /result/{job_id}` | the HTML report |
-| `GET /result/{job_id}?format=json` | the structured report |
-| `GET /result/{job_id}?format=md` | Markdown |
-
-`Accept: application/json` works too, though an explicit `?format=` wins over it.
-**No API key is needed** — the job id is the capability, exactly as it is for the
-page, so a report's owner can read it with their own tools.
-
-This is the endpoint to build an agent against. The synchronous JSON on
-`/analyze?format=json` still exists and is unchanged, but it runs the analysis
-while your connection waits and is therefore bounded by the edge's ~100s ceiling;
-a whole genome will not finish inside it.
-
-**Honour the `Retry-After` on the 202 and do not poll faster than it says.** The
-edge's managed security rules treat rapid repeat requests from one address as
-abuse and answer with a challenge, which a browser can solve and your client
-cannot; it will surface as a `403` that clears on its own a few minutes later.
-Polling every 10 seconds was enough to trigger it in testing.
+| `200` | The requested report format is ready. |
+| `202` | Queued or running. Honor `Retry-After`. |
+| `404` | Unknown report or incorrect credential. |
+| `410` | Expired or revoked. |
+| `500` | The analysis stopped. The response gives a safe next step. |
+| `503` | Status or result storage is temporarily unavailable. Keep the claim and retry. |
+| `504` | The job is overdue. Keep the claim and check again later. |
 
 ## For agents: MCP
 
@@ -115,7 +110,7 @@ authentication: the report id is the capability, exactly as it is for the page.
 | `get_report_summary(report_id)` | Counts by tier and topic, databases consulted, the strongest findings, and whether the report is complete. Call this first. |
 | `get_findings(report_id, tier, gene, topic, limit, offset)` | Query the findings. Ordered strongest-evidence-first, paged at 50. |
 
-`report_id` is the 32-hex string from a claim link (`/result/<report_id>`).
+For new claims, pass `report_id` as `<job_id>.<report_token>`. Legacy claims use their original 32-hex ID.
 
 **Every findings response carries `bounded` and `limits`.** When `bounded` is
 true the report itself is a truncated view — a consumer array commonly yields

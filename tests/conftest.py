@@ -29,3 +29,21 @@ def _no_real_queue_in_tests(monkeypatch):
     if web is not None:
         monkeypatch.setattr(web, "_queue_is_usable", lambda: False, raising=False)
     yield
+
+
+@pytest.fixture
+def fake_queue(monkeypatch):
+    from fakeredis import FakeRedis
+    q = FakeRedis()
+    monkeypatch.setattr(web, "_queue", lambda: q)
+    return q
+
+
+@pytest.fixture
+def storage(monkeypatch, fake_queue):
+    from tests.storage_fakes import Storage
+    s = Storage()
+    monkeypatch.setattr(web, "_r2_client", lambda: s)
+    monkeypatch.setattr(web, "R2_ENDPOINT", "https://storage.invalid")
+    monkeypatch.setattr(web, "ALWAYS_QUEUE", True)
+    return s

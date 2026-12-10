@@ -38,7 +38,7 @@ web = ["fastapi", "uvicorn[standard]", "python-multipart", "redis", "boto3",
 # instead, so this was invisible locally and only surfaced when CI installed
 # clean. pytest is here for the same reason: a test dependency the workflow knows
 # about but the project does not is a dependency waiting to drift.
-test = ["pytest", "httpx2"]
+test = ["pytest", "httpx2", "fakeredis[lua]"]
 
 [build-system]
 requires = ["setuptools>=61"]

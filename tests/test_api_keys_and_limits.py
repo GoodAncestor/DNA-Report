@@ -108,8 +108,8 @@ def test_one_tenant_exhausting_its_budget_does_not_lock_out_another():
     web._RATE_MAX = 2
     try:
         for _ in range(4):
-            client.get("/demo/blood?format=json&api_key=partner-secret")
-        r = client.get("/demo/blood?format=json&api_key=internal-secret")
+            client.get("/demo/blood?format=json", headers={"X-API-Key": "partner-secret"})
+        r = client.get("/demo/blood?format=json", headers={"X-API-Key": "internal-secret"})
         assert r.status_code != 429
     finally:
         web._RATE_MAX = 60
@@ -194,7 +194,7 @@ def test_metrics_requires_a_key():
 
 
 def test_metrics_counts_requests_refusals_and_names_each_tenant():
-    client.get("/demo/blood?format=json&api_key=partner-secret")
+    client.get("/demo/blood?format=json", headers={"X-API-Key": "partner-secret"})
     client.post("/analyze", files={"file": ("junk.txt", "not a genome", "text/plain")})
     m = client.get("/metrics", headers={"X-API-Key": "internal-secret"}).json()
     assert m["counters"]["key:partner"] >= 1

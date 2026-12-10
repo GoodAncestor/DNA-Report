@@ -275,7 +275,8 @@ def _pysam_readable(path: str, kind: InputKind, result: "ReportResult"):
     plain = os.path.join(tmp, os.path.basename(path)[: -len(".gz")])
     try:
         with gzip.open(path, "rb") as src, open(plain, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+            from .uploads import bounded_copy, MAX_EXPANDED_BYTES
+            bounded_copy(src, dst, MAX_EXPANDED_BYTES)
         result.notes.append(
             "This VCF was compressed with plain gzip rather than bgzip, so it was "
             "decompressed before analysis. The results are unaffected; bgzip is "

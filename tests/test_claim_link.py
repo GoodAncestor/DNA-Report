@@ -1,157 +1,102 @@
-"""A claim link must eventually stop saying "preparing".
-
-Every way a queued job can fail used to look exactly like a slow one: a 202
-behind a page that refreshed for ever. A worker that died between leasing a job
-and writing its report produced no error anywhere, so the link waited on a report
-nobody was writing, and the person watching it was told nothing.
-"""
-import uuid
+import gzip
+import json
+from urllib.parse import urlsplit
 
 import pytest
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
-import dnareport.web as web
-
-client = TestClient(web.app)
+from dnareport import job_state, web
 
 
-def _job():
-    return uuid.uuid4().hex
+@pytest.fixture
+def client():
+    return TestClient(web.app, base_url="https://testserver")
 
 
-def test_a_running_job_still_says_preparing():
-    r = client.get(f"/result/{_job()}")
-    assert r.status_code == 202
-    assert "Preparing your report" in r.text
-    assert r.headers["Retry-After"] == "15"
+def create_job(q):
+    receipt = job_state.Receipt.new()
+    assert job_state.enqueue(q, "dnareport:jobs:v2", receipt, "{}") == 1
+    return receipt
 
 
-def test_a_running_job_says_how_long_it_has_waited(monkeypatch):
-    """The page looked identical after twenty seconds and after two hours."""
-    monkeypatch.setattr(web, "_job_waited", lambda job_id: 240.0)
-    r = client.get(f"/result/{_job()}")
-    assert r.status_code == 202
-    assert "Waiting 4 minutes so far" in r.text
+def auth(receipt):
+    return {"X-Report-Token": receipt.token}
 
 
-def test_an_overdue_job_gives_up_instead_of_refreshing(monkeypatch):
-    monkeypatch.setattr(web, "_job_waited",
-                        lambda job_id: web.JOB_OVERDUE_SECONDS + 60)
-    r = client.get(f"/result/{_job()}")
-
-    # not a result, and a polling script must be able to tell
-    assert r.status_code == 504
-    assert "overdue" in r.text.lower()
-    # and it must not keep the user in the refresh loop it just escaped
-    assert "http-equiv=\"refresh\"" not in r.text
-    assert "Upload the file again" in r.text
+def test_unknown_id_is_not_pending(client):
+    assert client.get("/result/" + "a" * 32).status_code == 404
 
 
-def test_a_dead_lettered_job_says_so_at_once(monkeypatch):
-    """A known failure is answered immediately, not after the overdue timeout."""
-    monkeypatch.setattr(web, "_job_dead_lettered",
-                        lambda job_id: "RuntimeError: mirror volume is read-only")
-    r = client.get(f"/result/{_job()}")
-
-    assert r.status_code == 500
-    assert "did not complete" in r.text
-    assert "mirror volume is read-only" in r.text
-
-
-def test_a_finished_report_still_wins_over_every_failure_state(monkeypatch, tmp_path):
-    """An overdue or dead-lettered job whose report DID land must serve it — the
-    reasons above are only reachable when there is nothing to give."""
-    job_id = _job()
-    (tmp_path / f"{job_id}.html").write_text("<html>the report</html>")
-    monkeypatch.setattr(web, "RESULT_DIR", str(tmp_path))
-    monkeypatch.setattr(web, "_job_waited", lambda j: web.JOB_OVERDUE_SECONDS + 999)
-    monkeypatch.setattr(web, "_job_dead_lettered", lambda j: "some error")
-
-    r = client.get(f"/result/{job_id}")
-
-    assert r.status_code == 200
-    assert "the report" in r.text
-
-
-def test_elapsed_reads_as_time_not_seconds():
-    from dnareport.pages import _elapsed
-
-    assert _elapsed(45) == "45 seconds"
-    assert _elapsed(600) == "10 minutes"
-    assert _elapsed(3900) == "1 hour 5 minutes"
-    assert _elapsed(7200) == "2 hours"
-    assert _elapsed(None) == ""
-
-
-# ---------------------------------------------------------------- exports
-def test_the_claim_link_serves_markdown(monkeypatch):
+def test_claim_fragment_redeems_scoped_cookie_and_result_can_be_revoked(client, fake_queue, monkeypatch):
+    claim = create_job(fake_queue)
+    path = "/result/" + claim.job_id
+    assert urlsplit(claim.body()["claim_url"]).fragment == claim.token
+    assert client.get(path).status_code == 404
+    assert client.get("/claim/" + claim.job_id).headers["cache-control"] == "no-store"
+    r = client.post(path + "/session", headers=auth(claim))
+    assert r.status_code == 204
+    assert all(flag in r.headers["set-cookie"] for flag in ("HttpOnly", "Secure", "SameSite=strict", "Path=" + path))
+    r = client.get(path)
+    assert r.status_code == 202 and r.headers["retry-after"] == "15"
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert "Copy private link" in r.text
+    assert client.get(path + "/link").json() == {"claim_url": claim.body()["claim_url"]}
+    job_state.transition(fake_queue, claim.job_id, "ready")
     monkeypatch.setattr(web, "_r2_result_html",
-                        lambda job, fmt="html": "# DNA-Report\n" if fmt == "md" else None)
-    job = _job()
-    r = client.get(f"/result/{job}?format=md")
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/markdown")
-    assert f'{job}.md' in r.headers["content-disposition"]
-    assert r.text.startswith("# DNA-Report")
+                        lambda job, fmt: {"html":"<html><body>report</body></html>",
+                                          "json":'{"findings":[]}',"md":"# private report"}[fmt])
+    assert client.get(path + "?format=md").headers["content-disposition"].startswith("attachment;")
+    assert client.get(path, headers={"Accept":"application/json"}).json() == {"findings":[]}
+    assert client.delete(path).status_code == 403
+    assert client.delete(path, headers=auth(claim)).status_code == 204
+    assert client.get(path, headers=auth(claim)).status_code == 410
+    assert job_state.transition(fake_queue, claim.job_id, "ready") == 0
 
 
-def test_the_claim_link_serves_json(monkeypatch):
-    monkeypatch.setattr(web, "_r2_result_html",
-                        lambda job, fmt="html": '{"schema_version": "2.0"}'
-                        if fmt == "json" else None)
-    r = client.get(f"/result/{_job()}?format=json")
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("application/json")
-    assert r.json()["schema_version"] == "2.0"
+def test_status_and_mcp_agree(client, fake_queue, monkeypatch):
+    claim = create_job(fake_queue)
+    url = f"/result/{claim.job_id}?format=json"
+    mcp_ref = claim.job_id + "." + claim.token
+    assert web._read_report_for_mcp(claim.job_id)["status"] == "not_found"
+    for phase in ("queued", "running"):
+        job_state.transition(fake_queue, claim.job_id, phase)
+        response = client.get(url, headers=auth(claim))
+        assert response.status_code == 202 and response.json()["status"] == phase
+        assert web._read_report_for_mcp(mcp_ref)["status"] == phase
+    job_state.transition(fake_queue, claim.job_id, "failed", "unreadable_vcf")
+    assert client.get(url, headers=auth(claim)).status_code == 500
+    assert "VCF header" in web._read_report_for_mcp(mcp_ref)["detail"]
 
 
-def test_an_agent_can_ask_by_accept_header(monkeypatch):
-    """Someone else's agent should not have to know about a query parameter."""
-    seen = {}
-
-    def fake(job, fmt="html"):
-        seen["fmt"] = fmt
-        return "{}" if fmt == "json" else None
-    monkeypatch.setattr(web, "_r2_result_html", fake)
-
-    client.get(f"/result/{_job()}", headers={"Accept": "application/json"})
-    assert seen["fmt"] == "json"
+def test_ready_but_missing_storage_is_unavailable_not_pending(client, fake_queue):
+    claim = create_job(fake_queue)
+    job_state.transition(fake_queue, claim.job_id, "ready")
+    assert client.get("/result/" + claim.job_id, headers=auth(claim)).status_code == 503
 
 
-def test_an_explicit_format_beats_the_accept_header(monkeypatch):
-    """A browser sends a long Accept list it did not choose; ?format= is always
-    deliberate."""
-    assert web._requested_format("md", "application/json") == "md"
-    assert web._requested_format("", "application/json") == "json"
-    assert web._requested_format("", "text/html,*/*") == "html"
+def test_state_backend_outage_never_falls_back_to_r2(client, monkeypatch):
+    def outage(*a):
+        raise ConnectionError("queue unreachable")
+    def unexpected(*a):
+        pytest.fail("Storage must not be queried without checking authorization.")
+    monkeypatch.setattr(web, "_queue", outage)
+    monkeypatch.setattr(web, "_r2_result_html", unexpected)
+    assert client.get("/result/" + "a" * 32).status_code == 503
 
 
-def test_a_missing_export_does_not_masquerade_as_a_missing_report(monkeypatch):
-    """If only the JSON is absent, the caller must not be told the job is still
-    running for ever — it falls through to the same waiting/overdue logic."""
-    monkeypatch.setattr(web, "_r2_result_html", lambda job, fmt="html": None)
-    r = client.get(f"/result/{_job()}?format=json")
-    assert r.status_code in (202, 500, 504)
+def test_legacy_report_works_until_retention_limit(client, fake_queue, monkeypatch):
+    import time
+    job_id = "b" * 32
+    fake_queue.set(f"dnareport:queued:{job_id}", str(time.time() - 60))
+    monkeypatch.setattr(web, "_r2_result_html", lambda *args: '# ready')
+    assert client.get(f"/result/{job_id}?format=md").status_code == 200
+    fake_queue.set(f"dnareport:queued:{job_id}", str(time.time() - job_state.REPORT_TTL - 1))
+    assert client.get(f"/result/{job_id}?format=md").status_code == 410
 
 
-# --------------------------------------------------------------- stored gzip
-def test_a_compressed_report_is_inflated_on_read():
-    """Reports are stored gzipped, and boto3 returns the stored bytes regardless
-    of ContentEncoding — so the reader has to inflate them itself."""
-    import gzip
-    from dnareport.web import _maybe_gunzip
-    assert _maybe_gunzip(gzip.compress(b"<html>hi</html>")) == b"<html>hi</html>"
-
-
-def test_reports_stored_before_compression_still_read():
-    """The bucket holds plain objects written before this change; both shapes must
-    work from one code path, which is why the magic number is sniffed rather than
-    the metadata trusted."""
-    from dnareport.web import _maybe_gunzip
-    assert _maybe_gunzip(b"<html>plain</html>") == b"<html>plain</html>"
-
-
-def test_a_corrupt_gzip_does_not_take_the_page_down():
-    from dnareport.web import _maybe_gunzip
-    assert _maybe_gunzip(b"\x1f\x8btruncated") == b"\x1f\x8btruncated"
+def test_gzip_result_is_bounded(monkeypatch):
+    monkeypatch.setattr(web, "MAX_RESULT_BYTES", 100)
+    assert web._maybe_gunzip(gzip.compress(b"report")) == b"report"
+    with pytest.raises(web.ResultUnavailable):
+        web._maybe_gunzip(gzip.compress(b"report" * 20))

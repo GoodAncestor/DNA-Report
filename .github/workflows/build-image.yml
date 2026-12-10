@@ -17,6 +17,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch: {}
+  schedule:
+    - cron: "41 4 * * 2"
   # bio-core / MethylAsk / GeneAsk are resolved from their main at pip-install
   # time during this build, so a change to any of them alters the image without
   # touching this repo — and nothing here would rebuild. The engine repos
@@ -65,14 +67,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}   # ghcr accepts the workflow token
 
-      - name: Build and push
+      - uses: docker/setup-buildx-action@v3
+      - name: Build candidate with SBOM
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE }}:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ github.sha }}
+          sbom: true
+          provenance: mode=max
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           # build identity -> ENV in the image -> /health. Safe as build-args
           # (unlike the token below): a commit hash and a timestamp are not
           # secret, and being recorded in the layer history is the point.
@@ -85,6 +89,30 @@ jobs:
           # layer history and would leak once the image is public.
           secrets: |
             git_token=${{ secrets.ORG_READ_TOKEN }}
+      - name: Scan candidate OS and application packages
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          scanners: vuln
+          format: json
+          output: trivy.json
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Preserve scan evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-image-security
+          path: trivy.json
+      - name: Promote scanned digest
+        if: github.ref == 'refs/heads/main'
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "$REGISTRY/$IMAGE:$GITHUB_SHA" \
+            --tag "$REGISTRY/$IMAGE:latest" "$REGISTRY/$IMAGE@$IMAGE_DIGEST"
+          echo "App image: $REGISTRY/$IMAGE@$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
       # after each build, delete UNTAGGED versions (dangling layers every :sha
       # build leaves) so the package doesn't accumulate. Built-in GITHUB_TOKEN.
       - name: Prune untagged image versions

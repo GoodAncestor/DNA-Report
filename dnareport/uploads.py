@@ -32,9 +32,12 @@ callers already read it; `error` is what the UI renders.
 """
 from __future__ import annotations
 
+import gzip
 import os
 import re
+import tempfile
 import zipfile
+from contextlib import contextmanager
 
 # Cap for the inline front door. Real consumer genotype exports are 15-25 MB
 # uncompressed; whole-genome VCFs and arrays are far larger and belong on the
@@ -68,6 +71,11 @@ MAX_UPLOAD_BYTES = int(os.environ.get("DNAREPORT_MAX_UPLOAD_BYTES", 180 * 1024 *
 # circular import, and so the page's routing threshold is the server's own number
 # rather than a second opinion that can drift.
 INLINE_R2_MAX = int(os.environ.get("DNAREPORT_INLINE_R2_MAX", 64 * 1024 * 1024))
+MAX_EXPANDED_BYTES = int(os.environ.get("DNAREPORT_MAX_EXPANDED_BYTES", 4 * 1024**3))
+MAX_TEXT_RECORDS = int(os.environ.get("DNAREPORT_MAX_TEXT_RECORDS", 30_000_000))
+MAX_TEXT_LINE = 4 * 1024**2
+MIN_COVERAGE = 1
+MAX_COVERAGE = 1000
 
 # Shown to the user whenever we could not read a file. Kept in one place so the
 # error page, the API body and the landing-page copy cannot drift apart.
@@ -160,7 +168,22 @@ def check_size(n_bytes: int) -> None:
             status=400)
 
 
-def unwrap_archive(path: str, scratch: str) -> tuple[str, str | None]:
+def _input_limit():
+    return UploadError("input_limit", "This file exceeds the analysis limits",
+                       "The expanded file, record count, or individual line is too large.",
+                       hint="Upload a smaller export without changing its format.", status=413)
+
+
+def bounded_copy(src, dst, limit: int) -> None:
+    written = 0
+    while chunk := src.read(1024 * 1024):
+        written += len(chunk)
+        if written > limit:
+            raise _input_limit()
+        dst.write(chunk)
+
+
+def unwrap_archive(path: str, scratch: str, *, limit=None) -> tuple[str, str | None]:
     """If `path` is a ZIP, extract its genotype member into `scratch`.
 
     Returns `(path_to_analyse, note)` where `note` is a human sentence about the
@@ -195,14 +218,19 @@ def unwrap_archive(path: str, scratch: str) -> tuple[str, str | None]:
 
             # Guard against a decompression bomb: refuse before writing anything.
             biggest = max(members, key=lambda zi: zi.file_size)
-            check_size(biggest.file_size)
+            if limit is None:
+                check_size(biggest.file_size)
+                limit = MAX_UPLOAD_BYTES
+            elif biggest.file_size > limit:
+                raise _input_limit()
 
             # Flatten the name so nested paths cannot escape the scratch dir.
-            safe = os.path.basename(biggest.filename) or "upload.txt"
+            safe = os.path.basename(biggest.filename)
+            if safe in {"", ".", ".."}:
+                safe = "upload.txt"
             out = os.path.join(scratch, safe)
-            with zf.open(biggest) as src, open(out, "wb") as dst:
-                while chunk := src.read(1024 * 1024):
-                    dst.write(chunk)
+            with zf.open(biggest) as src, open(out, "xb") as dst:
+                bounded_copy(src, dst, limit)
     except UploadError:
         raise
     except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
@@ -215,6 +243,65 @@ def unwrap_archive(path: str, scratch: str) -> tuple[str, str | None]:
             status=415) from exc
 
     return out, f"Unpacked {os.path.basename(biggest.filename)} from the uploaded archive."
+
+
+@contextmanager
+def prepare_upload(path: str, scratch: str, *, expanded_limit=None):
+    """Normalize once before choosing a parser or inspecting the VCF header."""
+    from .detect import InputKind, detect
+    limit = MAX_EXPANDED_BYTES if expanded_limit is None else expanded_limit
+    with tempfile.TemporaryDirectory(prefix="prepared-", dir=scratch) as prepared:
+        local, note = unwrap_archive(path, prepared, limit=limit)
+        notes = [note] if note else []
+        with open(local, "rb") as f:
+            compressed = f.read(2) == b"\x1f\x8b"
+        # BAM is itself a BGZF container, not a compressed text input.
+        binary = local.lower().endswith((".bam", ".modbam", ".idat", ".pod5"))
+        if compressed and not binary:
+            name = os.path.basename(local)
+            name = name[:-3] if name.lower().endswith(".gz") else "decoded-" + name
+            if name in {"", ".", ".."}:
+                name = "decoded.txt"
+            target = os.path.join(prepared, "expanded")
+            os.mkdir(target)
+            target = os.path.join(target, name)
+            try:
+                with gzip.open(local, "rb") as src, open(target, "xb") as dst:
+                    bounded_copy(src, dst, limit)
+            except (OSError, EOFError) as exc:
+                raise UploadError("unreadable_archive", "We could not open that gzip file",
+                                  "The compressed file is incomplete or invalid.", status=415) from exc
+            local = target
+        elif note and os.path.getsize(local) > limit:
+            raise _input_limit()
+        if not binary:
+            if os.path.getsize(local) > limit:
+                raise _input_limit()
+            with open(local, "rb") as stream:
+                records = 0
+                while line := stream.readline(MAX_TEXT_LINE + 1):
+                    records += 1
+                    if len(line) > MAX_TEXT_LINE or records > MAX_TEXT_RECORDS:
+                        raise _input_limit()
+        kind = detect(local)
+        if kind == InputKind.UNKNOWN:
+            raise UploadError("unrecognised_format", "We could not tell what kind of file this is",
+                              "The file does not match a supported genotype or methylation format.",
+                              hint="Upload the original export or a supported file inside the archive.",
+                              status=415, accepted=True)
+        samples = None
+        if kind == InputKind.VCF:
+            try:
+                from biocore.variants.carried import n_samples
+                samples = n_samples(local)
+            except (ValueError, OSError) as exc:
+                raise UploadError("unreadable_vcf", "We could not read the VCF header",
+                                  "The VCF is incomplete or its header is invalid.", status=415) from exc
+            if not samples:
+                raise UploadError("vcf_without_samples", "This VCF has no sample columns",
+                                  "An individual report needs genotypes for at least one sample.",
+                                  status=415)
+        yield local, kind, samples, notes
 
 
 def sanitize_note(note: str, scratch: str, display_name: str) -> str:

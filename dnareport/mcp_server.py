@@ -37,7 +37,7 @@ ToolResult = dict[str, Any]
 
 #: Reports are addressed by the same id as the claim link, and validated the same
 #: way. Without this a tool argument would be a path into the results bucket.
-_REPORT_ID = re.compile(r"[0-9a-f]{32}")
+_REPORT_ID = re.compile(r"[0-9a-f]{32}(?:\.[A-Za-z0-9_-]{43})?")
 
 #: Host header values this endpoint answers to. The SDK's DNS-rebinding
 #: protection is ON by default and an EMPTY allow-list rejects everything with
@@ -59,8 +59,8 @@ DISCLAIMER = (
 def _bad_id(report_id: str) -> dict | None:
     if not _REPORT_ID.fullmatch(report_id or ""):
         return {"status": "invalid_report_id",
-                "detail": "A report id is the 32-character hex string at the end "
-                          "of a claim link, e.g. /result/<report_id>."}
+                "detail": "For a private claim, join its job ID and fragment token with a dot. "
+                          "Legacy claims use their original 32-character report ID."}
     return None
 
 

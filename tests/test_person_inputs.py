@@ -59,22 +59,9 @@ def test_nonnumeric_age_is_ignored(monkeypatch):
     assert "Age was not a number between 0 and 120 and was ignored" in response.text
 
 
-def test_enqueued_job_carries_validated_age_and_sex(monkeypatch):
-    class Queue:
-        def __init__(self):
-            self.items = []
-
-        def rpush(self, _name, value):
-            self.items.append(value)
-
-        def set(self, *args, **kwargs):
-            pass
-
-    queue = Queue()
-    monkeypatch.setattr(web, "_queue", lambda: queue)
-
+def test_enqueued_job_carries_validated_age_and_sex(fake_queue):
+    from dnareport import web
     web._enqueue_job("incoming/sample.vcf", "vcf", age="52", sex="female")
-
-    job = __import__("json").loads(queue.items[0])
+    job = __import__("json").loads(fake_queue.lindex("dnareport:jobs:v2", 0))
     assert job["age"] == 52.0
     assert job["sex"] == "female"

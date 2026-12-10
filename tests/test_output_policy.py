@@ -80,6 +80,7 @@ def test_noncommercial_labels_and_outputs_remain_available(monkeypatch):
 @pytest.mark.parametrize('fmt,body', [('html','<html>old research score</html>'), ('json','{"findings":[]}'), ('md','---\nformat: old\n---\nsecret')])
 def test_old_saved_artifacts_cannot_bypass_commercial_mode(monkeypatch, fmt, body):
     monkeypatch.setenv('DNAREPORT_OUTPUT_MODE', 'commercial')
+    monkeypatch.setattr(web, "_job_waited", lambda *a: 0)
     monkeypatch.setattr(web, '_r2_result_html', lambda *args: body)
     response = TestClient(web.app).get('/result/'+'a'*32, params={'format': fmt})
     assert response.status_code == 409
@@ -89,6 +90,7 @@ def test_old_saved_artifacts_cannot_bypass_commercial_mode(monkeypatch, fmt, bod
 def test_new_commercial_artifacts_are_claimable(monkeypatch):
     monkeypatch.setenv('DNAREPORT_OUTPUT_MODE', 'commercial')
     artifacts = {'html': report_html(result()), 'json': json.dumps(result_to_json(result())), 'md': report_markdown(result())}
+    monkeypatch.setattr(web, "_job_waited", lambda *a: 0)
     monkeypatch.setattr(web, '_r2_result_html', lambda job, fmt: artifacts[fmt])
     for fmt in artifacts:
         assert TestClient(web.app).get('/result/'+'b'*32, params={'format': fmt}).status_code == 200
@@ -103,6 +105,7 @@ def test_demo_html_cache_is_partitioned_by_output_mode(monkeypatch):
 
 def test_mcp_saved_report_is_blocked_without_compatible_policy(monkeypatch):
     monkeypatch.setenv('DNAREPORT_OUTPUT_MODE', 'commercial')
+    monkeypatch.setattr(web, "_job_waited", lambda *a: 0)
     monkeypatch.setattr(web, '_r2_result_html', lambda *args: '{"findings":["SECRET_RESTRICTED"]}')
     response = web._read_report_for_mcp('c'*32)
     assert response['status'] == 'blocked'

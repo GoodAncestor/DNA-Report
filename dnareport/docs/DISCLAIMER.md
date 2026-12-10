@@ -16,7 +16,18 @@ advice.
 
 ## Privacy
 
-Your file is processed on this server and shared with no one.
+Analysis runs on our servers. Uploaded bytes and reports may be stored in
+Cloudflare R2. Successful analysis removes the input. Failed or incomplete
+uploads may be retained for up to seven days under the storage lifecycle.
+Reports are available for up to 30 days. Anyone with the private claim link
+can open the report until it expires or you revoke access.
+
+When local reference data or caches cannot answer, configured scientific
+providers may receive selected variants or methylation probe IDs for annotation.
+We do not send the entire upload to those annotation providers. Operational
+records may keep job status and limited metadata needed for delivery, retries,
+and abuse prevention. If email delivery is offered and you request it, the
+delivery service receives your address and the claim link.
 
 ## Talk to a professional
 

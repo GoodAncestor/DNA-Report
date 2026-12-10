@@ -83,7 +83,7 @@ def test_json_requires_key():
 
 
 def test_json_with_key_returns_schema():
-    r = client.get("/demo/blood?format=json&api_key=test-key")
+    r = client.get("/demo/blood?format=json", headers={"X-API-Key":"test-key"})
     assert r.status_code == 200
     j = r.json()
     assert j["schema_version"] == "2.1"
@@ -112,7 +112,7 @@ def test_combined_demo_has_both_modalities():
 
 
 def test_combined_demo_json():
-    j = client.get("/demo/combined?format=json&api_key=test-key").json()
+    j = client.get("/demo/combined?format=json", headers={"X-API-Key":"test-key"}).json()
     # genome ClinVar findings carry gene + cancer topic
     genes = {f.get("gene") for f in j["findings"]}
     assert "BRCA2" in genes
@@ -122,10 +122,12 @@ def test_combined_demo_json():
 
 def test_api_docs_gated():
     assert client.get("/api/openapi.json").status_code == 401
-    assert client.get("/api/openapi.json?api_key=test-key").status_code == 200
-    assert client.get("/api/docs?api_key=test-key").status_code == 200
-    # public schema disabled
-    assert client.get("/openapi.json").status_code == 404
+    assert client.get("/api/openapi.json?api_key=test-key").status_code == 401
+    assert client.get("/api/openapi.json", headers={"X-API-Key":"test-key"}).status_code == 200
+    r = client.get("/api/docs")
+    assert r.status_code == 200
+    assert "test-key" not in r.text and "?api_key=" not in r.text
+    assert r.headers["cache-control"] == "no-store"
 
 
 def test_array_genotype_detected_and_routed():

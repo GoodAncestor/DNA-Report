@@ -23,7 +23,7 @@ from __future__ import annotations
 import json as _json
 
 from . import __version__
-from .uploads import MAX_UPLOAD_BYTES, ACCEPTED_FORMATS, INLINE_R2_MAX
+from .uploads import MAX_UPLOAD_BYTES, ACCEPTED_FORMATS, MAX_COVERAGE
 
 TISSUES = ["blood", "saliva", "buccal", "other"]
 
@@ -188,8 +188,8 @@ _LANDING_TEMPLATE = """<!doctype html>
    <p class="eyebrow">Good&nbsp;Ancestor &middot; open genomics</p>
    <h1>DNA&#8202;<span class="dash">&mdash;</span>&#8202;Report</h1>
    <p class="lede">Read a methylation or genome file and get an interpretation grouped by
-     how much scientific support each finding actually has. Everything runs on the
-     server &mdash; your file is not shared with any third party.</p>
+     how much scientific support each finding actually has. Analysis runs on our
+     servers. Read how uploads and reports are handled before sending your file.</p>
    <div class="track" aria-hidden="true"></div>
  </header>
 
@@ -230,7 +230,7 @@ _LANDING_TEMPLATE = """<!doctype html>
      </div>
      <div class="field">
        <label for="min_coverage">Minimum methylation coverage</label>
-       <input id="min_coverage" type="number" min="1" max="1000000" step="1" value="5" style="width:7em">
+       <input id="min_coverage" type="number" min="1" max="__MAX_COVERAGE__" step="1" value="5" style="width:7em">
        <span class="hint">CpGs below this many valid calls remain unreported.</span>
      </div>
      <div class="field" id="strand-control">
@@ -276,14 +276,14 @@ _LANDING_TEMPLATE = """<!doctype html>
          We estimate it from your file and show the estimate.</span>
      </div>
 
-     <div class="field">
+     <div class="field" __NOTIFY_HIDDEN__>
        <label for="notify_email">Email me</label>
        <input id="notify_email" type="email" placeholder="you@example.com" autocomplete="email">
        <span class="hint">Optional. Large genomes can take a few minutes; give an email only
          if you want a link when it's done &mdash; otherwise just bookmark the result page.</span>
      </div>
 
-     <div class="field">
+     <div class="field" __NEWSLETTER_HIDDEN__>
        <label class="check" for="newsletter"><input id="newsletter" type="checkbox">
          Newsletter</label>
        <span class="hint">Separate, optional, and off by default &mdash; a delivery email is
@@ -293,7 +293,8 @@ _LANDING_TEMPLATE = """<!doctype html>
 
    <div class="actions">
      <button class="primary btn" id="go" disabled>Analyze</button>
-     <span class="status" id="status"></span>
+     <button class="btn" id="cancel-upload" type="button" hidden>Cancel saved upload</button>
+     <span class="status" id="status" role="status"></span>
    </div>
 
    <div class="fail" id="fail" role="alert" aria-live="assertive">
@@ -319,9 +320,13 @@ _LANDING_TEMPLATE = """<!doctype html>
    <div class="privacy">
      <p class="rule" style="margin-top:30px">What happens to your file</p>
      <ul>
-       <li>Processed on the server, shared with no one.</li>
-       <li>Deleted after the report is produced.</li>
-       <li>No third-party scripts or trackers on this page.</li>
+       <li>Files may be stored temporarily in Cloudflare R2. Successful processing
+         removes the input. Incomplete or failed uploads may be retained for up to
+         seven days under the configured storage lifecycle.</li>
+       <li>We may query scientific services using selected variant or probe IDs.
+         We do not send the full uploaded file to those annotation providers.</li>
+       <li>Private reports are available for up to 30 days. Anyone with your
+         claim link can open the report until you revoke it or it expires.</li>
      </ul>
    </div>
   </aside>
@@ -398,6 +403,7 @@ _LANDING_TEMPLATE = """<!doctype html>
 
 <script>
  const ONT_UPLOADS_ENABLED=__ONT_ENABLED__;
+ const NOTIFY_ENABLED=__NOTIFY_ENABLED__, NEWSLETTER_ENABLED=__NEWSLETTER_ENABLED__;
  document.getElementById('ont-worker-note').hidden=ONT_UPLOADS_ENABLED;
  // ---- recognise the chosen file client-side ---------------------------
  // Cosmetic only: it mirrors the labels dnareport.detect produces so the user
@@ -584,6 +590,15 @@ _LANDING_TEMPLATE = """<!doctype html>
    if(chosen!==f) return;                       // a newer pick superseded this one
    const label = classifyHead(f.name, text);
    if(label===null){ go.disabled=true; refuseUnreadable(f, text); return; }
+   if(cancelUpload && crypto.subtle){
+     try{
+       const key=await fileSlot(f);
+       if(chosen!==f)return;
+       const session=savedGet(key);
+       currentSave=session?{key,session}:null;
+       cancelUpload.hidden=!session;
+     }catch{}
+   }
    detectedKind=label==='bedMethyl methylation calls'?'bedmethyl':null;
    const nativeKind=detectedKind||heavyKind(f.name);
    ontControls.hidden=!['pod5','modbam','bedmethyl'].includes(nativeKind);
@@ -664,101 +679,7 @@ _LANDING_TEMPLATE = """<!doctype html>
    failEl.scrollIntoView({behavior:'smooth',block:'nearest'});
  }
 
- // ---- unwrap archives in the browser ----------------------------------
- // 23andMe, AncestryDNA, MyHeritage and FTDNA all hand you a ZIP, so a ZIP is
- // what people actually upload. Unpacking it here rather than on the server
- // means the genotype text is all that crosses the network: a smaller upload,
- // and one less copy of an archive to handle. Uses the platform's own
- // DecompressionStream — no library, consistent with this page fetching nothing
- // from anywhere. If the browser lacks it we upload as-is; the server unwraps
- // ZIPs too, so this is an optimisation, never the only line of defence.
- const NOISE=/(^|\\/)(__MACOSX\\/|\\.|readme|license|checksum)|\\.md5$/i;
-
- async function inflate(blob,fmt){
-   return await new Response(blob.stream().pipeThrough(
-     new DecompressionStream(fmt))).blob();
- }
- async function readLE(blob,start,len){
-   return new DataView(await blob.slice(start,start+len).arrayBuffer());
- }
-
- async function unzip(file){
-   // locate the end-of-central-directory record in the tail
-   const tailLen=Math.min(file.size,66000);
-   const tail=new DataView(await file.slice(file.size-tailLen).arrayBuffer());
-   let eocd=-1;
-   for(let i=tail.byteLength-22;i>=0;i--){
-     if(tail.getUint32(i,true)===0x06054b50){ eocd=i; break; }
-   }
-   if(eocd<0) throw new Error('not a readable zip');
-   const count=tail.getUint16(eocd+10,true),
-         cdSize=tail.getUint32(eocd+12,true),
-         cdOff=tail.getUint32(eocd+16,true);
-   if(cdOff===0xffffffff) throw new Error('zip64 unsupported');
-
-   const cd=new DataView(await file.slice(cdOff,cdOff+cdSize).arrayBuffer());
-   const dec=new TextDecoder();
-   let p=0,best=null;
-   for(let i=0;i<count&&p+46<=cd.byteLength;i++){
-     if(cd.getUint32(p,true)!==0x02014b50) break;
-     const method=cd.getUint16(p+10,true),
-           cSize=cd.getUint32(p+20,true),
-           uSize=cd.getUint32(p+24,true),
-           nLen=cd.getUint16(p+28,true),
-           xLen=cd.getUint16(p+30,true),
-           kLen=cd.getUint16(p+32,true),
-           lOff=cd.getUint32(p+42,true),
-           name=dec.decode(new Uint8Array(cd.buffer,cd.byteOffset+p+46,nLen));
-     p+=46+nLen+xLen+kLen;
-     if(name.endsWith('/')||!uSize||NOISE.test(name)) continue;
-     if(method!==0&&method!==8) continue;
-     if(!best||uSize>best.uSize) best={method,cSize,uSize,lOff,name};
-   }
-   if(!best) throw new Error('nothing readable inside the zip');
-   // Trust the declared size only as far as a limit. Inflating an entry that
-   // claims 1 GiB materialises 1 GiB in the tab; a crafted archive would OOM the
-   // page rather than fall back, which defeats the "never break the page" intent
-   // below. The server-side unwrapper applies the same cap before extracting.
-   if(best.uSize>MAX_UNZIP) throw new Error('archive contents too large to unpack here');
-
-   // local header tells us where this member's bytes actually start
-   const lh=await readLE(file,best.lOff,30);
-   if(lh.getUint32(0,true)!==0x04034b50) throw new Error('bad local header');
-   const start=best.lOff+30+lh.getUint16(26,true)+lh.getUint16(28,true);
-   const raw=file.slice(start,start+best.cSize);
-   const out=best.method===8?await inflate(raw,'deflate-raw'):raw;
-   return new File([out],best.name.split('/').pop(),{type:'text/plain'});
- }
-
- // Returns the file to actually upload. Never throws: if unpacking fails we
- // hand back the original and let the server have its own go at it.
- async function unwrap(file){
-   if(typeof DecompressionStream==='undefined') return file;
-   const n=file.name.toLowerCase();
-   try{
-     if(n.endsWith('.zip')){
-       statusEl.textContent='Unpacking your archive\\u2026';
-       return await unzip(file);
-     }
-     if(n.endsWith('.gz')&&!n.endsWith('.vcf.gz')){
-       statusEl.textContent='Decompressing\\u2026';
-       const out=await inflate(file,'gzip');
-       return new File([out],file.name.replace(/\\.gz$/i,''),{type:'text/plain'});
-     }
-   }catch(err){ /* fall through and upload the original */ }
-   return file;
- }
-
- // ---- large-file upload (straight to R2) ------------------------------
- // Heavy inputs — raw arrays, modBAMs, multi-sample VCFs — must not stream
- // through the front door. They go to the R2 Worker at /submit/*, which mints a
- // multipart upload, takes the parts at the edge, and enqueues a job; we then
- // hand the user a claim link they can bookmark. Until now the app refused
- // heavy kinds with a pointer to this flow and no way to reach it.
- const MAX_UNZIP = 512 * 1024 * 1024;    // refuse to inflate more than this in-tab
- const R2_PART = 16 * 1024 * 1024;         // R2 wants >=5MB for all but the last
- // the Worker validates `kind` against its own allow-list, so these strings
- // must stay in step with KINDS in cloudflare/r2-upload-worker.js
+ // ---- resumable storage upload ----------------------------------------
  const HEAVY_KIND = [
    [/\\.idat$/i, 'idat'], [/\\.(mod)?bam$/i, 'modbam'], [/\\.pod5$/i, 'pod5'],
    [/\\.vcf(\\.gz)?$/i, 'vcf'], [/\\.bed(methyl)?(\\.gz)?$/i, 'bedmethyl'],
@@ -770,69 +691,113 @@ _LANDING_TEMPLATE = """<!doctype html>
    return '23andme';
  }
 
- async function jsonOrThrow(r,what){
-   if(!r.ok){
-     const e=new Error(what+' failed (HTTP '+r.status+')'); e.status=r.status; throw e;
-   }
-   return await r.json();
+ function notificationFields(){
+   const em=document.getElementById('notify_email'), nl=document.getElementById('newsletter');
+   return {notify_email:NOTIFY_ENABLED&&em?em.value:'',newsletter:!!(NEWSLETTER_ENABLED&&nl&&nl.checked)};
  }
 
- // Returns a job id. Reports progress into the overlay as it goes.
- // Parts go STRAIGHT to R2 on presigned URLs. They used to be PUT to a Cloudflare
- // Worker which streamed each into storage, which meant every byte of a whole
- // genome crossed the zone — where the edge inspects request bodies and refuses
- // what it cannot parse. A compressed genome therefore had no working route at
- // all: too big for the instant path, and blocked on the parts path. Now the
- // front door only ever sees small JSON, which is the part inspection can read.
+ const savedPrefix='dnareport-upload-v2:';
+ const cancelUpload=document.getElementById('cancel-upload');
+ let currentSave=null, uploading=false;
+ function savedGet(key){ try{return JSON.parse(sessionStorage.getItem(key));}catch{return null;} }
+ function savedSet(key,value){
+   try{if(value)sessionStorage.setItem(key,JSON.stringify(value));else sessionStorage.removeItem(key);}catch{}
+ }
+ async function fileSlot(file){
+   const read=(start,end)=>file.slice(start,end).arrayBuffer();
+   const first=await read(0,Math.min(file.size,65536));
+   const last=await read(Math.max(0,file.size-65536),file.size);
+   const id=await crypto.subtle.digest('SHA-256',await new Blob([
+     JSON.stringify([file.name,file.size,file.lastModified]),first,last]).arrayBuffer());
+   return savedPrefix+Array.from(new Uint8Array(id),x=>x.toString(16).padStart(2,'0')).join('');
+ }
+ async function storagePost(path, body, session){
+   const headers={'content-type':'application/json','X-Error-Format':'json'};
+   if(session)headers['X-Upload-Token']=session.upload_token;
+   const r=await fetch('/upload/multipart/'+path,{method:'POST',headers,
+     body:JSON.stringify({...body,...(session?{session_id:session.session_id}:{})})});
+   if(r.ok)return r.status===204?{}:r.json();
+   const data=await r.json().catch(()=>({}));
+   const e=new Error((data.error&&data.error.message)||data.detail||('HTTP '+r.status));
+   e.status=r.status; throw e;
+ }
+ if(cancelUpload)cancelUpload.onclick=async()=>{
+   if(!currentSave||uploading)return;
+   const {key,session}=currentSave;
+   try{ await storagePost('cancel',{},session); }
+   catch(err){ if(err.status!==404){
+     showFail({code:'cancel_pending',title:'Cancellation was not confirmed',message:err.message}); return;
+   }}
+   savedSet(key,null); currentSave=null; cancelUpload.hidden=true;
+   statusEl.textContent='Saved upload canceled.';
+ };
+
  async function largeUpload(file){
-   const kind=heavyKind(file.name);
+   const key=await fileSlot(file);
+   let session=savedGet(key), status=null;
    const metadata=uploadMetadata();
-   setOverlay('Preparing a secure upload\\u2026');
-   const init=await jsonOrThrow(await fetch('/upload/multipart/create',{
-     method:'POST',headers:{'content-type':'application/json','X-Error-Format':'json'},
-     body:JSON.stringify({filename:file.name,kind:kind,size:file.size,...metadata})},
-   ),'Starting the upload');
-
-   const partSize=init.part_size||R2_PART;
-   const total=Math.max(1,Math.ceil(file.size/partSize));
-   const parts=[];
-   // URLs are signed in batches: minting hundreds up front for a multi-gigabyte
-   // file would start every expiry clock while the first parts are still going up
-   const BATCH=50;
-   for(let start=0;start<total;start+=BATCH){
-     const nums=[];
-     for(let n=start+1;n<=Math.min(total,start+BATCH);n++) nums.push(n);
-     const signed=await jsonOrThrow(await fetch('/upload/multipart/sign',{
-       method:'POST',headers:{'content-type':'application/json'},
-       body:JSON.stringify({key:init.key,uploadId:init.uploadId,parts:nums})},
-     ),'Preparing part URLs');
-
-     for(const n of nums){
-       const blob=file.slice((n-1)*partSize,Math.min(file.size,n*partSize));
-       setOverlay('Uploading part '+n+' of '+total+'\\u2026');
-       const r=await fetch(signed.urls[String(n)],{method:'PUT',body:blob});
-       if(!r.ok) throw new Error('Uploading part '+n+' failed (HTTP '+r.status+')');
-       // R2 returns the part's ETag; completion needs every one of them
-       const etag=r.headers.get('etag');
-       if(!etag) throw new Error('Part '+n+' uploaded but returned no ETag');
-       parts.push({partNumber:n,etag:etag});
+   setOverlay('Preparing a private upload…');
+   if(session){
+     try{status=await storagePost('status',{},session);}
+     catch(err){
+       if(err.status!==404)throw err;
+       savedSet(key,null);session=null;
      }
    }
-
-   setOverlay('Finishing up\\u2026');
-   const em=document.getElementById('notify_email');
-   const nl=document.getElementById('newsletter');
-   const done=await jsonOrThrow(await fetch('/upload/multipart/complete',{
-     method:'POST',headers:{'content-type':'application/json','X-Error-Format':'json'},
-     body:JSON.stringify({key:init.key,uploadId:init.uploadId,parts:parts,kind:kind,...metadata,
-       notify_email:(em&&em.value)||'',newsletter:!!(nl&&nl.checked)})},
-   ),'Finishing the upload');
-
-   if(!done.job_id){
-     const e=new Error('The file uploaded, but no analysis job was created.');
-     e.noJob=true; throw e;
+   if(!session){
+     session=await storagePost('create',{filename:file.name,kind:heavyKind(file.name),
+                                       size:file.size,...metadata});
+     savedSet(key,session);
    }
-   return done.job_id;
+   currentSave={key,session};
+   if(cancelUpload)cancelUpload.hidden=false;
+   if(status&&status.claim_url){savedSet(key,null);return status.claim_url;}
+   const seen=new Set((status&&status.parts)||[]);
+   session.checks ||= {};
+   const checksum=async(blob)=>Array.from(new Uint8Array(await crypto.subtle.digest(
+     'SHA-256',await blob.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
+
+   const partSize=session.part_size, total=Math.ceil(file.size/partSize);
+   if(!status||status.status!=='uploaded'){
+     const missing=[];
+     if(seen.size)setOverlay('Checking saved parts against this file…');
+     for(let n=1;n<=total;n++){
+       const has=seen.has(n)&&session.checks[n];
+       if(!has || await checksum(file.slice((n-1)*partSize,n*partSize))!==session.checks[n]){
+         missing.push(n);
+       }
+     }
+     for(let offset=0;offset<missing.length;offset+=16){
+       const nums=missing.slice(offset,offset+16);
+       let signed=await storagePost('sign',{parts:nums},session);
+       for(const n of nums){
+         setOverlay('Uploading part '+n+' of '+total+'…');
+         const blob=file.slice((n-1)*partSize,Math.min(file.size,n*partSize));
+         for(let attempt=0;attempt<3;attempt++){
+           let r=null;
+           try{r=await fetch(signed.urls[String(n)],{method:'PUT',body:blob});}
+           catch(err){if(attempt===2)throw err;}
+           if(r&&r.ok){
+             session.checks[n]=await checksum(blob);
+             savedSet(key,session);
+             break;
+           }
+           if(attempt===2||(r&&r.status>=400&&r.status<500&&![401,403,408,429].includes(r.status))){
+             throw new Error('Part '+n+' was not accepted'+(r?' (HTTP '+r.status+')':'')+'.');
+           }
+           if(r&&[401,403].includes(r.status)){
+             Object.assign(signed.urls,(await storagePost('sign',{parts:[n]},session)).urls);
+           }
+           await new Promise(resolve=>setTimeout(resolve,300*(attempt+1)));
+         }
+       }
+     }
+   }
+   setOverlay('Upload stored. Requesting analysis…');
+   const done=await storagePost('complete',{...metadata,...notificationFields()},session);
+   if(!done.claim_url)throw new Error('Storage received the file but no claim link was returned.');
+   savedSet(key,null);
+   return done.claim_url;
  }
 
  // Map a transport-level failure onto the same structured shape, so a proxy
@@ -896,64 +861,6 @@ _LANDING_TEMPLATE = """<!doctype html>
  // queue, and still returns a report immediately. Ceiling substituted from the
  // server's own so the two cannot disagree about what fits.
  const COMPRESSED = /\\.(gz|zip)$/i;
- const INLINE_R2_MAX = __INLINE_R2_MAX__;
-
- // Straight to object storage, then ask the server to analyse what landed. The
- // bytes never touch the front door; only a small JSON naming the object does,
- // which is the part inspection can actually read. No queue and no claim link —
- // a consumer export interprets in seconds, and the common case should not pay
- // for the rare one.
- async function runDirectUpload(file){
-   try{
-     setOverlay('Preparing upload\\u2026');
-     const signResp = await fetch('/upload/sign',{method:'POST',
-       headers:{'content-type':'application/json','X-Error-Format':'json'},
-       body:JSON.stringify({filename:file.name,size:file.size})});
-     if(signResp.status===413){            // too big for the instant path
-       return await runLargeUpload(file);
-     }
-     if(!signResp.ok){
-       const j=await signResp.json().catch(()=>null);
-       hideOverlay(); statusEl.textContent=''; go.disabled=false;
-       showFail((j&&j.error)||transportError(signResp));
-       return false;
-     }
-     const sign=await signResp.json();
-
-     setOverlay('Uploading\\u2026');
-     const put=await fetch(sign.url,{method:'PUT',body:file});
-     if(!put.ok) throw new Error('the storage upload was rejected (HTTP '+put.status+')');
-
-     setOverlay('Generating your report\\u2026');
-     statusEl.textContent='Analyzing\\u2026 this runs on the server and may take a moment.';
-     const r=await fetch('/analyze/r2',{method:'POST',
-       headers:{'content-type':'application/json','Accept':'text/html',
-                'X-Error-Format':'json'},
-       body:JSON.stringify({key:sign.key,...uploadMetadata()})});
-     const ct=r.headers.get('content-type')||'';
-     // same rule as the inline path: only a SUCCESSFUL html response may replace
-     // this page, so an edge error page can never be grafted in as a report
-     if(r.ok&&ct.includes('text/html')){ showReport(await r.text()); return true; }
-     if(await claimIfQueued(r,ct))return true;
-     let err=null;
-     if(ct.includes('application/json')){
-       const j=await r.json().catch(()=>null);
-       if(j) err=j.error||{code:'error',title:'That upload did not go through',
-                           message:j.detail||''};
-     }
-     hideOverlay(); statusEl.textContent=''; go.disabled=false;
-     showFail(err||transportError(r));
-     return false;
-   }catch(err){
-     hideOverlay(); statusEl.textContent=''; go.disabled=false;
-     showFail({code:'direct_upload_failed',
-       title:'The upload did not finish',
-       message:String((err&&err.message)||err),
-       hint:'Nothing was analysed and nothing was stored, so trying again is safe.'});
-     return false;
-   }
- }
-
  // A queued response can now come back from ANY upload route, because every
  // upload is handed to a worker unless the queue is unavailable. One function
  // recognises it, so the two upload paths cannot disagree about what a job looks
@@ -963,28 +870,23 @@ _LANDING_TEMPLATE = """<!doctype html>
    // clone: if this turns out not to be a job, the caller still needs the body
    // to read the error out of it
    const j=await r.clone().json().catch(()=>null);
-   if(j&&j.job_id){ window.location.href='/result/'+j.job_id; return true; }
+   if(j&&j.claim_url){ window.location.assign(j.claim_url); return true; }
    return false;
  }
 
  async function runLargeUpload(file){
+   uploading=true;
    try{
-     const jobId=await largeUpload(file);
-     window.location.href='/result/'+jobId;      // claim link; bookmarkable
+     const claimUrl=await largeUpload(file);
+     window.location.assign(claimUrl);
      return true;
    }catch(err){
      hideOverlay(); statusEl.textContent=''; go.disabled=false;
-     showFail(err&&err.noJob
-       ? {code:'not_queued',title:'Your file uploaded, but nothing picked it up',
-          message:String(err.message),
-          hint:'The upload itself succeeded. This is a problem on our side — the '+
-               'job queue did not accept it. Please try again shortly.'}
-       : {code:'large_upload_failed',title:'The large-file upload did not finish',
-          message:String((err&&err.message)||err),
-          hint:'Nothing was analysed. Large uploads resume from scratch, so it is '+
-               'safe to try again.'});
+     showFail({code:'upload_incomplete',title:'The file or analysis request is not confirmed',
+       message:String((err&&err.message)||err),
+       hint:'Choose the same file in this tab and select Analyze to retry. Saved parts are reused when available.'});
      return false;
-   }
+   }finally{uploading=false;}
  }
 
  go.onclick=async()=>{
@@ -1006,15 +908,15 @@ _LANDING_TEMPLATE = """<!doctype html>
    if(ALWAYS_HEAVY.test(chosen.name)||detectedKind==='bedmethyl'){ await runLargeUpload(chosen); return; }
    // Compressed: the front door cannot accept it whatever its size, so it goes
    // to storage directly. Under the analysis ceiling this still returns a report
-   // in the same interaction; above it, runDirectUpload hands off to the queue.
-   if(COMPRESSED.test(chosen.name)){ await runDirectUpload(chosen); return; }
+   // through the resumable storage path, then queued for analysis.
+   if(COMPRESSED.test(chosen.name)){ await runLargeUpload(chosen); return; }
    // Too big to survive the edge: go straight to the parts upload rather than
    // spending the user's bandwidth on a POST that cannot be accepted.
    if(chosen.size>INLINE_MAX){ await runLargeUpload(chosen); return; }
 
    let r;
    try{
-     const payload=await unwrap(chosen);
+     const payload=chosen;
      setOverlay('Generating your report\\u2026');
      statusEl.textContent='Analyzing\\u2026 this runs on the server and may take a moment.';
      const fd=new FormData(); fd.append('file',payload);
@@ -1026,16 +928,15 @@ _LANDING_TEMPLATE = """<!doctype html>
      // every upload is now handed to a worker, so a file posted here runs later
      // just like a large one, and dropping the address would silently ignore
      // someone who asked to be told when their report was ready.
-     const em=document.getElementById('notify_email');
-     const nl=document.getElementById('newsletter');
-     if(em&&em.value)fd.append('notify_email',em.value);
-     if(nl&&nl.checked)fd.append('newsletter','1');
+     const intent=notificationFields();
+     if(intent.notify_email)fd.append('notify_email',intent.notify_email);
+     if(intent.newsletter)fd.append('newsletter','1');
      r=await fetch('/analyze',{method:'POST',body:fd,headers:{\n       // success must stay HTML (the report); errors must be JSON so the\n       // panel below can show the reason instead of a bare status code\n       'Accept':'text/html','X-Error-Format':'json'}});
    }catch(err){
      hideOverlay(); statusEl.textContent='';
      showFail({code:'network',title:'We could not reach the analyser',
        message:String(err&&err.message||err),
-       hint:'Check your connection and try again \\u2014 nothing was uploaded.'});
+       hint:'Check your connection. The server may have received the file, even without a reply.'});
      go.disabled=false; return;
    }
 
@@ -1088,5 +989,5 @@ _LANDING_TEMPLATE = """<!doctype html>
 LANDING_HTML = (_LANDING_TEMPLATE
                 .replace("__VERSION__", __version__)
                 .replace("__INLINE_MAX__", str(MAX_UPLOAD_BYTES))
-                .replace("__INLINE_R2_MAX__", str(INLINE_R2_MAX))
+                .replace("__MAX_COVERAGE__", str(MAX_COVERAGE))
                 .replace("__ACCEPTED_FORMATS__", _json.dumps(ACCEPTED_FORMATS)))

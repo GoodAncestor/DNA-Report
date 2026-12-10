@@ -56,34 +56,17 @@ def test_idat_is_refused_with_r2_pointer(monkeypatch):
     assert "R2" in r.json()["detail"] or "upload" in r.json()["detail"].lower()
 
 
-def test_a_heavy_kind_is_accepted_as_a_job_when_there_is_a_queue(monkeypatch):
-    """With a worker to send it to, refusing an IDAT is the wrong answer — the
-    refusal only ever existed because this box could not do the work itself."""
+def test_a_heavy_kind_is_accepted_as_a_job_when_there_is_a_queue(monkeypatch, storage):
     monkeypatch.setattr(web, "_queue_is_usable", lambda: True)
-    monkeypatch.setattr(web, "_r2_client",
-                        lambda: type("S", (), {"upload_file": lambda *a: None})())
-    monkeypatch.setattr(web, "_enqueue_job", lambda *a, **kw: "d" * 32)
-    with tempfile.NamedTemporaryFile("wb", suffix=".idat", delete=False) as f:
-        f.write(b"\x00" * 64); path = f.name
-    with open(path, "rb") as fh:
-        r = client.post("/analyze", files={"file": ("x.idat", fh, "application/octet-stream")})
-    os.unlink(path)
+    r = client.post("/analyze", files={"file": ("x.idat", b"fixture", "application/octet-stream")})
     assert r.status_code == 200
-    assert r.json()["job_id"] == "d" * 32
+    assert r.json()["claim_url"].startswith("/claim/")
 
 
 def test_enqueue_requires_token():
     # no ENQUEUE_TOKEN set + no queue -> unauthorized (token check is first)
     r = client.post("/enqueue", json={"r2_key": "k", "kind": "idat"})
     assert r.status_code == 401
-
-
-def test_result_valid_but_unready_is_202():
-    # a well-formed (hex uuid) job id that hasn't finished -> friendly 202 page
-    import uuid
-    r = client.get(f"/result/{uuid.uuid4().hex}")
-    assert r.status_code == 202
-    assert "Preparing your report" in r.text
 
 
 def test_result_malformed_id_is_404():

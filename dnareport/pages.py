@@ -281,7 +281,7 @@ def _elapsed(seconds: float | None) -> str:
     return f"{h} hour{'s' if h > 1 else ''}" + (f" {m} minutes" if m else "")
 
 
-def waiting_page(job_id: str, waited: float | None = None) -> str:
+def waiting_page(job_id: str, waited: float | None = None, *, private_claim=False) -> str:
     """The claim-link page shown while a queued job is still being worked.
 
     Self-refreshing and bookmarkable: the same URL becomes the report the moment
@@ -294,6 +294,10 @@ def waiting_page(job_id: str, waited: float | None = None) -> str:
     esc = _html.escape
     waited_line = (f"<p class='job'>Waiting {esc(_elapsed(waited))} so far</p>"
                    if waited is not None else "")
+    return_note = ("This page refreshes itself. Use <strong>Copy private link</strong> "
+                   "to return from another browser or share access."
+                   if private_claim else
+                   "This page refreshes itself. Keep the report link somewhere private.")
     body = f"""
  <header>
    <p class="eyebrow">Good&nbsp;Ancestor &middot; DNA-Report</p>
@@ -304,8 +308,7 @@ def waiting_page(job_id: str, waited: float | None = None) -> str:
  <div class="plate">
    <div class="spin" role="status" aria-label="Working"></div>
    <p>Your file is being analysed against the reference databases.</p>
-   <p>This page refreshes itself. You can also <strong>bookmark this link</strong> and
-     come back &mdash; it becomes your report the moment it is ready.</p>
+   <p>{return_note}</p>
    {waited_line}
    <p class="job">Job {esc(job_id)}</p>
  </div>
@@ -405,3 +408,114 @@ def job_failed_page(job_id: str, reason: str = "") -> str:
  </div>
 """
     return _shell("DNA-Report — analysis failed", body, _EMPTY_CSS)
+
+
+def claim_page(job_id: str) -> str:
+    """Keep the credential in the fragment until the browser redeems it."""
+    target = "/result/" + job_id
+    return _shell("Open your private report", f"""
+<header><h1>Open your private report</h1><div class="track"></div></header>
+<p>Anyone with the original claim link can open the report. Keep that link somewhere private.</p>
+<p id="claim-status" role="status">Checking access…</p>
+<noscript>Enable JavaScript to open this claim link or use the report API.</noscript>
+<script>
+(async () => {{
+  const status = document.getElementById("claim-status");
+  const token = location.hash.slice(1);
+  try {{
+    const r = await fetch("{target}/session", {{
+      method: "POST", headers: {{"X-Report-Token": token}}
+    }});
+    if (!r.ok) {{
+      status.textContent = r.status === 410 ? "This claim has expired or was revoked."
+        : r.status >= 500 ? "The report service is unavailable. Keep your link and try again shortly."
+        : "This claim could not be opened. Use the complete original private link.";
+      return;
+    }}
+    location.replace("{target}");
+  }} catch {{
+    status.textContent = "We could not connect. Keep your private link and try again.";
+  }}
+}})();
+</script>""")
+
+
+def api_docs_page() -> str:
+    return _shell("DNA-Report API", """
+<header><h1>DNA-Report API</h1><div class="track"></div></header>
+<p>Use your issued key in the X-API-Key header. The key stays out of the address bar.</p>
+<form id="schema-form">
+  <label for="schema-key">API key</label>
+  <input id="schema-key" type="password" required autocomplete="off">
+  <button class="btn" type="submit">Load OpenAPI schema</button>
+</form>
+<pre id="schema-output" role="status" style="white-space:pre-wrap"></pre>
+<script>
+const form = document.getElementById("schema-form");
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = document.getElementById("schema-key");
+  const output = document.getElementById("schema-output");
+  const headers = {"X-API-Key": input.value};
+  input.value = "";
+  try {
+    const response = await fetch("/api/openapi.json", {headers, cache:"no-store"});
+    output.textContent = response.ok ? JSON.stringify(await response.json(), null, 2)
+      : "Could not load the schema (HTTP " + response.status + ").";
+  } catch {
+    output.textContent = "Could not connect to the API.";
+  }
+});
+</script>""")
+
+
+def result_state_page(title: str, message: str) -> str:
+    return _shell(title, f"""
+<header><h1>{_html.escape(title)}</h1><div class="track"></div></header>
+<p class="plate">{_html.escape(message)}</p>
+<p><a href="/">Go back to DNA-Report</a></p>""")
+
+
+def report_access_panel(document: str, job_id: str) -> str:
+    target = "/result/" + job_id
+    panel = f"""
+<aside aria-label="Private report access" style="margin:1em;padding:.75em;border:1px solid currentColor">
+  <strong>Private report</strong> · Anyone with the original claim link can open it.
+  <button type="button" id="dnr-copy">Copy private link</button>
+  <button type="button" id="dnr-revoke">Revoke access</button>
+  <input id="dnr-link" aria-label="Private claim link" readonly hidden>
+  <span id="dnr-access-status" role="status"></span>
+</aside>
+<script>
+(() => {{
+  const status = document.getElementById("dnr-access-status");
+  document.getElementById("dnr-copy").onclick = async () => {{
+    try {{
+      const r = await fetch("{target}/link", {{cache:"no-store"}});
+      if (!r.ok) throw Error();
+      const input = document.getElementById("dnr-link");
+      input.value = new URL((await r.json()).claim_url, location.origin).href;
+      input.hidden = false;
+      input.select();
+      try {{
+        await navigator.clipboard.writeText(input.value);
+        input.value = "";
+        input.hidden = true;
+        status.textContent = "Private link copied.";
+      }} catch {{ status.textContent = "Copy the selected private link."; }}
+    }} catch {{ status.textContent = "Could not retrieve the private link."; }}
+  }};
+  document.getElementById("dnr-revoke").onclick = async () => {{
+    if (!confirm("Revoke this link and all active browser access to the report?")) return;
+    try {{
+      const r = await fetch("{target}", {{method:"DELETE"}});
+      if (!r.ok) throw Error();
+      location.reload();
+    }} catch {{ status.textContent = "Could not revoke access. Try again."; }}
+  }};
+}})();
+</script>
+"""
+    import re
+    return re.sub(r"<body(?:\s[^>]*)?>", lambda m: m.group(0) + panel,
+                  document, count=1, flags=re.I)

@@ -54,7 +54,8 @@ queue backend the /enqueue path is disabled and only inline analysis runs, so th
 app degrades to a standalone analyzer.
 """
 from __future__ import annotations
-import os, re, sys, json, uuid, shutil, tempfile, contextlib, math, html as _html
+import os, re, sys, json, uuid, shutil, tempfile, contextlib, math, logging, hmac, html as _html
+import base64, subprocess, signal
 from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Header, Form, Request
@@ -62,7 +63,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse,
                                Response)
 from fastapi.concurrency import run_in_threadpool
 
-from . import __version__
+from . import __version__, job_state, upload_sessions
 from .detect import detect, InputKind
 from .tiering import job_tier, queue_enabled, QUEUED
 from .orchestrate import analyze, compare, _marker_url, _scan_stats
@@ -71,8 +72,9 @@ from .report import (KIND_LABEL as _KIND_LABEL, render_report, report_html,
 from .tissue import infer_tissue
 from .landing import LANDING_HTML
 from . import pages
-from .uploads import (UploadError, ACCEPTED_FORMATS, INLINE_R2_MAX, stream_to_disk,
-                      unwrap_archive)
+from .uploads import (UploadError, ACCEPTED_FORMATS, INLINE_R2_MAX, MAX_UPLOAD_BYTES,
+                      MIN_COVERAGE, MAX_COVERAGE, prepare_upload, stream_to_disk)
+from .http_safety import HttpSafety
 
 RESULT_DIR = os.environ.get("DNAREPORT_RESULT_DIR", tempfile.gettempdir())
 QUEUE_URL = os.environ.get("DNAREPORT_QUEUE_URL")
@@ -83,6 +85,8 @@ ENQUEUE_TOKEN = os.environ.get("ENQUEUE_TOKEN")
 # commit distinguishes them. Unset outside a built image (local dev, tests).
 BUILD_COMMIT = os.environ.get("DNAREPORT_COMMIT") or "unknown"
 BUILD_TIME = os.environ.get("DNAREPORT_BUILD_TIME") or "unknown"
+REQUIRE_MATCHED_WORKERS = os.getenv("DNAREPORT_REQUIRE_MATCHED_WORKERS", "0") == "1"
+INLINE_DEADLINE = int(os.getenv("DNAREPORT_INLINE_DEADLINE_S", "75" if BUILD_COMMIT != "unknown" else "0"))
 # R2 results bucket: worker-produced reports land here (a worker runs on a
 # different machine than the app, so R2 is the shared substrate). The app reads
 # from it to serve /result. Only the trusted app holds these read creds — worker
@@ -123,6 +127,8 @@ R2_QUEUED_PREFIX = "incoming/"
 # DNAREPORT_ALWAYS_QUEUE=0 to put every upload back on the old path — the queued
 # route is new in production and this is how it gets reverted without a deploy.
 ALWAYS_QUEUE = os.environ.get("DNAREPORT_ALWAYS_QUEUE", "1") not in ("0", "", "false")
+NOTIFY_ENABLED = os.getenv("DNAREPORT_NOTIFY_ENABLED", "0") == "1"
+NEWSLETTER_ENABLED = NOTIFY_ENABLED and os.getenv("DNAREPORT_NEWSLETTER_ENABLED", "0") == "1"
 ONT_UPLOADS_ENABLED = os.environ.get("DNAREPORT_ONT_UPLOADS_ENABLED", "0").lower() in ("1", "true")
 
 
@@ -141,7 +147,7 @@ R2_PART_SIZE = 16 * 1024 * 1024
 # Ceiling for a queued upload. Matches the Cloudflare Worker's own MAX_BYTES so
 # the two paths cannot disagree about what is acceptable — the Worker route still
 # exists and still enforces its own.
-MULTIPART_MAX = int(os.environ.get("DNAREPORT_MULTIPART_MAX", 20 * 1024**3))
+MULTIPART_MAX = int(os.environ.get("DNAREPORT_MULTIPART_MAX", 4 * 1024**3))
 
 # Kinds a queued job may declare. Mirrors KINDS in the Worker and the worker's own
 # dispatch; the analysis re-detects from the file regardless, so this is a gate on
@@ -157,6 +163,8 @@ async def _json_body(request) -> dict:
     there, which is exactly what happened while testing this flow."""
     try:
         body = await request.json()
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="request body is not valid JSON")
     if not isinstance(body, dict):
@@ -184,53 +192,50 @@ def _r2_client():
     import boto3
     from botocore.config import Config
     return boto3.client("s3", endpoint_url=R2_ENDPOINT, region_name="auto",
-                        config=Config(signature_version="s3v4"))
+                        config=Config(signature_version="s3v4", connect_timeout=4, read_timeout=10,
+                                      retries={"total_max_attempts": 2}))
+
+class ResultUnavailable(Exception):
+    """Storage could not be checked. Distinct from an absent key."""
+
+
+MAX_RESULT_BYTES = int(os.getenv("DNAREPORT_MAX_RESULT_BYTES", 256 * 1024**2))
+
 
 def _maybe_gunzip(raw: bytes) -> bytes:
-    """Inflate a stored report if it is compressed.
-
-    Reports are stored gzipped — measured 24x on the JSON of a real report, which
-    is what makes publishing a complete finding set affordable instead of capping
-    it for storage. boto3 does NOT honour ContentEncoding on the way back: it
-    returns exactly the bytes stored, so this has to be done here.
-
-    Sniffing the magic number rather than reading the metadata is deliberate.
-    Objects written before this change are stored plain, and both must keep
-    working from the same code path — a reader that trusted ContentEncoding would
-    hand a browser the raw deflate stream for every report in the bucket today.
-    """
     if raw[:2] == b"\x1f\x8b":
-        import gzip
-        try:
-            return gzip.decompress(raw)
-        except OSError:
-            return raw       # truncated or not really gzip: let the caller see it
+        from gzip import GzipFile
+        from io import BytesIO
+        with GzipFile(fileobj=BytesIO(raw)) as f:
+            raw = f.read(MAX_RESULT_BYTES + 1)
+    if len(raw) > MAX_RESULT_BYTES:
+        raise ResultUnavailable("Stored report is too large to serve.")
     return raw
 
 
+def _object_missing(exc):
+    return str(getattr(exc, "response", {}).get("Error", {}).get("Code", "")) in {
+        "NoSuchKey", "404", "NotFound", "NoSuchUpload",
+    }
+
+
 def _r2_result_html(job_id: str, fmt: str = "html") -> str | None:
-    """Fetch a worker-produced report from the R2 results bucket, or None if it
-    isn't there yet / R2 isn't configured. `fmt` selects the published format —
-    the worker writes html, json and md for every job."""
     if not R2_ENDPOINT:
         return None
     try:
-        import boto3
-        s3 = boto3.client("s3", endpoint_url=R2_ENDPOINT)   # creds from env
-        obj = s3.get_object(Bucket=R2_RESULTS_BUCKET, Key=f"{job_id}.{fmt}")
-        return _maybe_gunzip(obj["Body"].read()).decode("utf-8", "replace")
-    except Exception as e:
-        # "not there yet" is the normal case while a worker is still running the
-        # job — stay quiet for it. ANYTHING else (no boto3, bad creds, wrong
-        # bucket) is a misconfiguration, and the caller turns None into a 202
-        # "still processing" page — so a broken read path looks exactly like a
-        # slow job and hides indefinitely. Swallowing this silently is what let a
-        # missing boto3 dependency survive to the first real end-to-end test.
-        code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
-        if code not in ("NoSuchKey", "404"):
-            print(f"R2 result read FAILED for {job_id}: {type(e).__name__}: {e}",
-                  file=sys.stderr, flush=True)
-        return None
+        obj = _r2_client().get_object(Bucket=R2_RESULTS_BUCKET, Key=f"{job_id}.{fmt}")
+        with contextlib.closing(obj["Body"]) as stream:
+            raw = stream.read(MAX_RESULT_BYTES + 1)
+        if len(raw) > MAX_RESULT_BYTES:
+            raise ResultUnavailable("Stored report is too large to serve.")
+        return _maybe_gunzip(raw).decode("utf-8")
+    except Exception as exc:
+        if _object_missing(exc):
+            return None
+        logging.getLogger(__name__).warning("Result storage read failed (%s)", type(exc).__name__)
+        raise ResultUnavailable from exc
+
+
 # API keys for the JSON surface. Must be set explicitly via the DNAREPORT_API_KEY
 # env var — there is deliberately NO default, so a public clone ships no working
 # key and the JSON API stays closed until an operator sets one. Interactive HTML
@@ -291,40 +296,14 @@ _DEMOS = {
 # API key (see the gated routes below) rather than public — the JSON API is
 # key-guarded, so its documentation is too.
 def _read_report_for_mcp(report_id: str) -> dict:
-    """Give an agent the published JSON for a report, or say why it cannot yet.
-
-    Mirrors what /result answers, in a shape a tool can act on: a definite failure
-    and a job still running are different facts, and an agent that cannot tell
-    them apart will either poll a dead job for ever or give up on a live one.
-    """
-    body = _r2_result_html(report_id, "json")
-    if body is not None:
-        from .output_policy import artifact_allowed
-        if not artifact_allowed(body, "json"):
-            return {"status": "blocked", "detail": "The saved report is incompatible with commercial output mode. Regenerate it under the current mode."}
+    job_id, _, token = report_id.partition(".")
+    status, body = _private_report(job_id, token, "json")
+    if status == "ready":
         try:
-            return {"status": "ready", "report": json.loads(body)}
+            return {"status": status, "report": json.loads(body)}
         except ValueError:
-            return {"status": "error",
-                    "detail": "The stored report is not readable as JSON."}
-    error = _job_dead_lettered(report_id)
-    if error:
-        return {"status": "failed", "detail": error,
-                "advice": "This analysis stopped with an error. Uploading the "
-                          "file again is the fastest fix."}
-    waited = _job_waited(report_id)
-    if waited is None:
-        return {"status": "not_found",
-                "detail": "No report with that id. Check the claim link, or the "
-                          "report may have passed its 30-day expiry."}
-    if waited > JOB_OVERDUE_SECONDS:
-        return {"status": "overdue", "waited_seconds": int(waited),
-                "detail": "This job has taken far longer than an analysis should "
-                          "and is unlikely to complete. Stop polling."}
-    return {"status": "working", "waited_seconds": int(waited),
-            "retry_after_seconds": 15,
-            "detail": "The analysis is still running. Poll no faster than "
-                      "retry_after_seconds."}
+            return {"status": "unavailable", "detail": "The stored report could not be read."}
+    return {"status": status, **body}
 
 
 @contextlib.asynccontextmanager
@@ -353,6 +332,7 @@ except Exception as _mcp_exc:      # the app must serve reports without MCP
 
 app = FastAPI(title="DNA-Report", docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=_lifespan)
+app.add_middleware(HttpSafety, multipart_body_limit=MAX_UPLOAD_BYTES + 1024 * 1024)
 if _MCP is not None:
     # Mounted, not proxied: the SDK owns the protocol envelope (per-request _meta,
     # resultType, the Mcp-Method/Mcp-Name header rules), and reimplementing any of
@@ -400,21 +380,26 @@ async def _upload_error(request: Request, exc: UploadError):
 # sufficient; a Redis-backed limiter is the productization step (PRODUCTION_TODO).
 import time as _time
 import threading as _threading
+from collections import OrderedDict
 _RATE_MAX = int(os.environ.get("DNAREPORT_RATE_MAX", "60"))        # tokens
 _RATE_WINDOW = float(os.environ.get("DNAREPORT_RATE_WINDOW", "60"))  # seconds
-_rate_state: dict[str, list] = {}   # key -> [tokens, last_refill_ts]
+_rate_state: OrderedDict[str, list] = OrderedDict()
+_rate_lock = _threading.Lock()   # key -> [tokens, last_refill_ts]
 
 
 def _rate_limit(key: str):
     """Token-bucket: DNAREPORT_RATE_MAX requests per DNAREPORT_RATE_WINDOW per key.
     Raises 429 when exhausted."""
-    now = _time.time()
-    tokens, last = _rate_state.get(key, [_RATE_MAX, now])
-    tokens = min(_RATE_MAX, tokens + (now - last) * (_RATE_MAX / _RATE_WINDOW))
+    now = _time.monotonic()
+    with _rate_lock:
+        tokens, last = _rate_state.pop(key, [_RATE_MAX, now])
+        tokens = min(_RATE_MAX, tokens + (now - last) * (_RATE_MAX / _RATE_WINDOW))
+        _rate_state[key] = [max(0, tokens - 1), now] if tokens >= 1 else [tokens, now]
+        if len(_rate_state) > 100_000:
+            _rate_state.popitem(last=False)
     if tokens < 1:
         _count("status:429")
-        raise HTTPException(status_code=429, detail="rate limit exceeded; slow down")
-    _rate_state[key] = [tokens - 1, now]
+        raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
 
 
 # ---- concurrency guard on analysis -----------------------------------------
@@ -528,7 +513,7 @@ def _queue():
     if not QUEUE_URL:
         return None
     import redis
-    return redis.from_url(QUEUE_URL)
+    return redis.from_url(QUEUE_URL, socket_connect_timeout=2, socket_timeout=3)
 
 
 def _render_full(result, out_path: str) -> str:
@@ -569,7 +554,7 @@ def _extension_supported(filename: str) -> bool:
     return ext in _SUPPORTED_EXT
 
 
-def _check_api_key(x_api_key: str, key_q: str) -> str:
+def _check_api_key(x_api_key: str) -> str:
     """Guard the JSON surface and return the caller's label. Fail closed: if no
     key is configured on the server the JSON API is disabled entirely (503),
     never open. Otherwise the caller's key must be one we issued."""
@@ -577,12 +562,12 @@ def _check_api_key(x_api_key: str, key_q: str) -> str:
         raise HTTPException(status_code=503,
                             detail="JSON API is not enabled on this instance "
                                    "(no DNAREPORT_API_KEY configured).")
-    label = _resolve_key(x_api_key or key_q)
+    label = _resolve_key(x_api_key)
     if label is None:
         _count("status:401")
         raise HTTPException(status_code=401,
                             detail="JSON output requires a valid API key "
-                                   "(header X-API-Key or ?api_key=).")
+                                   "(header X-API-Key).")
     # Bucket on the LABEL, not the secret, so one tenant burning its allowance
     # cannot spend another's — a shared bucket would make any consumer a denial
     # of service on every other consumer.
@@ -602,12 +587,12 @@ def explain_backend_for(key_label: str, requested: str) -> str | None:
 
 
 def _requested_explain_backend(
-    requested: str, x_api_key: str = "", key_q: str = ""
+    requested: str, x_api_key: str = ""
 ) -> str | None:
     """Authenticate a CLI request without putting its API key on the job."""
     if requested not in _ADMIN_EXPLAIN:
         return None
-    label = _check_api_key(x_api_key, key_q)
+    label = _check_api_key(x_api_key)
     return explain_backend_for(label, requested)
 
 
@@ -670,8 +655,8 @@ def _upload_metadata(*, kind=None, tissue=None, age=None, sex=None,
         if isinstance(min_coverage, bool) or not re.fullmatch(r"[0-9]+", str(min_coverage)):
             raise HTTPException(400, "Minimum methylation coverage must be a positive integer")
         coverage = int(min_coverage)
-        if not 1 <= coverage <= 1000000:
-            raise HTTPException(400, "Minimum methylation coverage must be between 1 and 1000000")
+        if not MIN_COVERAGE <= coverage <= MAX_COVERAGE:
+            raise HTTPException(400, f"Minimum methylation coverage must be between {MIN_COVERAGE} and {MAX_COVERAGE}")
         values["min_coverage"] = coverage
     if combined_strands not in (None, ""):
         if combined_strands not in (True, False, "true", "false", "1", "0"):
@@ -688,12 +673,15 @@ def _body_metadata(body, *, kind=None):
 
 
 def _run_and_respond(local, tissue, filename="", *, want_json=False,
-                     x_api_key="", key_q="", age=None, sex=None,
+                     x_api_key="", age=None, sex=None,
                      sample_id=None, reference_build=None, min_coverage=None,
-                     combined_strands=None):
+                     combined_strands=None, prepared_kind=None, samples=None,
+                     input_notes=(), auth_checked=False):
     """Shared path for uploads and demos: detect, gate heavy kinds, run, then
     return HTML (human) or JSON (agents/products, key-guarded)."""
-    kind = detect(local)
+    kind = prepared_kind if prepared_kind is not None else detect(local)
+    if want_json and not auth_checked:
+        _check_api_key(x_api_key)
     metadata = _upload_metadata(kind=kind.value, tissue=tissue, sample_id=sample_id,
                                 reference_build=reference_build, min_coverage=min_coverage,
                                 combined_strands=combined_strands)
@@ -739,22 +727,17 @@ def _run_and_respond(local, tissue, filename="", *, want_json=False,
     # VCF routing: a MULTI-sample VCF is a reconcile-my-tests job (compare);
     # a SINGLE-sample VCF is interpretation (analyze -> ClinVar + traits).
     if kind == InputKind.VCF:
-        n = 1
-        try:
-            from biocore.variants.carried import n_samples
-            n = n_samples(local)
-        except Exception:
-            pass
+        from biocore.variants.carried import n_samples
+        n = samples if samples is not None else n_samples(local)
         res = compare(local) if n >= 2 else analyze(local, **analyze_kwargs)
     else:
         res = analyze(local, **analyze_kwargs)
-    res.notes.extend(person_notes)
+    res.notes.extend([*person_notes, *input_notes])
 
     from .explain import explain_promoted
     explain_promoted(res, cache_only=True)
 
     if want_json:
-        _check_api_key(x_api_key, key_q)
         return JSONResponse(compose_result_views(
             res, marker_url=_marker_url,
             filename=filename or os.path.basename(local),
@@ -770,6 +753,46 @@ def _run_and_respond(local, tissue, filename="", *, want_json=False,
         res, filename=filename or os.path.basename(local),
         scratch=os.path.dirname(local),
         kind_label=_KIND_LABEL.get(kind, kind.value)))
+
+
+def _run_prepared(local, scratch, tissue=None, **kwargs):
+    with prepare_upload(local, scratch, expanded_limit=MAX_UPLOAD_BYTES) as (path, kind, samples, notes):
+        return _run_and_respond(path, tissue, filename=os.path.basename(local),
+                                prepared_kind=kind, samples=samples, input_notes=notes, **kwargs)
+
+
+def _bounded_inline(local, scratch, *, want_json, x_api_key, **kwargs):
+    if want_json:
+        _check_api_key(x_api_key)
+    args = {**kwargs, "want_json": want_json, "auth_checked": True}
+    if INLINE_DEADLINE <= 0:
+        return _run_prepared(local, scratch, **args)
+    proc = subprocess.Popen([sys.executable, "-m", "dnareport.inline_job"],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        proc.communicate(json.dumps({"local": local, "scratch": scratch, "kwargs": args}).encode(),
+                         timeout=INLINE_DEADLINE)
+        if proc.returncode:
+            raise HTTPException(503, "Analysis did not finish. Try a queued upload.")
+        result = json.loads(Path(scratch, "inline-result.json").read_text())
+        if "upload_error" in result:
+            err = result["upload_error"]
+            raise UploadError(err["code"], err["title"], err["message"], hint=err.get("hint", ""),
+                              status=result["status"], accepted="accepted" in err)
+        if "error" in result:
+            raise HTTPException(result["status"], result["error"])
+        return Response(base64.b64decode(result["data"]), media_type=result["type"],
+                        status_code=result["status"])
+    except subprocess.TimeoutExpired as exc:
+        raise UploadError("analysis_timeout", "The instant analysis took too long",
+                          "Use the resumable upload to run the analysis in the background.",
+                          status=504) from exc
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
 
 
 def _wants_json(accept: str, fmt: str) -> bool:
@@ -797,6 +820,11 @@ def _cached_demo_html(key: str, build) -> str:
 def landing():
     from .reference_demo import CARD, directory, ready
     page = LANDING_HTML.replace("__ONT_ENABLED__", "true" if ONT_UPLOADS_ENABLED else "false")
+    email, newsletter = _notification_flags()
+    page = (page.replace("__NOTIFY_ENABLED__", "true" if email else "false")
+                .replace("__NEWSLETTER_ENABLED__", "true" if newsletter else "false")
+                .replace("__NOTIFY_HIDDEN__", "" if email else "hidden")
+                .replace("__NEWSLETTER_HIDDEN__", "" if newsletter else "hidden"))
     return HTMLResponse(page.replace("__HG002_CARD__", CARD if ready(directory(RESULT_DIR)) else ""))
 
 
@@ -863,7 +891,7 @@ def ai_prediction_demo(format: str = ""):
 
 @app.get("/demo/combined")
 def demo_combined(format: str = "", accept: str = Header(default=""),
-                  x_api_key: str = Header(default=""), api_key: str = ""):
+                  x_api_key: str = Header(default="")):
     """A profile with BOTH a methylome and a genome upload, merged into one
     report — so the source (methylome/genome) bubble and filter are exercised.
     Registered before /demo/{kind} so the static path wins."""
@@ -894,7 +922,7 @@ def demo_combined(format: str = "", accept: str = Header(default=""),
         return m
 
     if _wants_json(accept, format):
-        _check_api_key(x_api_key, key_q=api_key)
+        _check_api_key(x_api_key)
         return JSONResponse(compose_result_views(
             _build(), marker_url=_marker_url, filename="combined demo",
         )["json"])
@@ -970,7 +998,7 @@ def demo_hg002(format: str = "", accept: str = Header(default="")):
 
 @app.get("/demo/{kind}")
 def demo(kind: str, format: str = "", accept: str = Header(default=""),
-         x_api_key: str = Header(default=""), api_key: str = ""):
+         x_api_key: str = Header(default="")):
     """Load a bundled real demo profile and render its report (HTML or JSON)."""
     if kind not in _DEMOS:
         raise HTTPException(status_code=404, detail=f"no demo '{kind}'")
@@ -981,7 +1009,7 @@ def demo(kind: str, format: str = "", accept: str = Header(default=""),
     want_json = _wants_json(accept, format)
     if want_json:
         return _run_and_respond(path, tissue, filename=fname, want_json=True,
-                                x_api_key=x_api_key, key_q=api_key)
+                                x_api_key=x_api_key)
     # cache the deterministic demo HTML so repeat clicks are instant
     def _render():
         resp = _run_and_respond(path, tissue, filename=fname, want_json=False)
@@ -990,75 +1018,84 @@ def demo(kind: str, format: str = "", accept: str = Header(default=""),
     return HTMLResponse(_cached_demo_html(f"kind:{kind}", _render))
 
 
-@app.post("/upload/sign")
-async def upload_sign(request: Request):
-    """Mint a presigned PUT so the browser can send a file straight to R2.
+def _upload_key(prefix, filename):
+    # No user filename in object or failure logs. The suffix carries only format.
+    suffix = re.search(r"(\.[a-z0-9]{1,16})(\.gz)?$", os.path.basename(filename).lower())
+    return f"{prefix}{uuid.uuid4().hex}/sample{suffix.group(0) if suffix else '.txt'}"
 
-    Compressed uploads cannot reach the analyser through the front door — the
-    edge inspects request bodies and refuses content it cannot parse, which is
-    every zip and every .gz. That is the majority of real uploads: 23andMe,
-    AncestryDNA, MyHeritage and FTDNA all hand the user a zip.
 
-    So the bytes go to object storage directly and the front door carries only
-    small JSON, which is the part where inspection is meaningful. The upload is
-    not exempted from anything; it stops travelling through a hop that was never
-    able to read it.
-
-    The URL is bound by the signature to one bucket, one key, PUT, and a short
-    expiry. The key is generated HERE, never taken from the caller, so this
-    cannot be steered at an object it did not create.
-    """
-    _rate_limit(_client_key(request))
-    body = await _json_body(request)
-    filename = str(body.get("filename") or "upload")
-    _require_native_worker(_advisory_kind(filename))
+def _notification_flags():
+    if not NOTIFY_ENABLED or not REQUIRE_MATCHED_WORKERS:
+        return NOTIFY_ENABLED, NEWSLETTER_ENABLED
     try:
-        size = int(body.get("size") or 0)
-    except (TypeError, ValueError):
-        size = 0
+        q = _queue()
+        pools = [_matched_workers(q)]
+        if ONT_UPLOADS_ENABLED:
+            pools.append(_matched_workers(q, "ont"))
+        email = all(rows and all(row.get("notify") for row in rows) for rows in pools)
+        newsletter = email and NEWSLETTER_ENABLED and all(
+            all(row.get("newsletter") for row in rows) for rows in pools)
+        return email, newsletter
+    except Exception:
+        return False, False
 
-    ext_ok = _extension_supported(filename)
-    if not ext_ok:
-        raise UploadError(
-            "unsupported_format", "We do not have a parser for this kind of file",
-            f"Nothing in this analyser reads {os.path.splitext(filename)[1] or 'that'} "
-            "files, so uploading it could not produce a report.",
-            hint="Checked before the upload rather than after it.",
-            status=415, accepted=True)
-    if size > INLINE_R2_MAX:
-        raise UploadError(
-            "needs_large_file_upload", "That file goes through the large-file upload",
-            f"This upload is {size / (1024*1024):.0f} MB; the instant path accepts up "
-            f"to {INLINE_R2_MAX // (1024*1024)} MB.",
-            hint="Use the large-file upload, which streams the file in parts and "
-                 "hands you a link you can bookmark while it runs.",
-            status=413)
-    if not R2_ENDPOINT:
-        raise UploadError(
-            "no_object_store", "This instance cannot accept uploads that way",
-            "Direct-to-storage upload is not configured on this deployment.",
-            hint="A standalone instance without R2 accepts small uncompressed "
-                 "files through the ordinary upload instead.",
-            status=503)
 
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename))[:120] or "upload"
-    key = f"{R2_INLINE_PREFIX}{uuid.uuid4().hex}/{safe}"
-    url = _r2_client().generate_presigned_url(
-        "put_object", Params={"Bucket": R2_INCOMING_BUCKET, "Key": key},
-        ExpiresIn=900)
-    return {"key": key, "url": url, "expires_in": 900}
+def _notification_intent(email="", newsletter=False):
+    if not email and not newsletter:
+        return "", False
+    enabled, newsletter_enabled = _notification_flags()
+    if not enabled:
+        return "", False
+    address = str(email or "").strip()
+    if address and (len(address) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", address)):
+        raise HTTPException(400, "Enter a valid email address, or leave it blank.")
+    selected = newsletter is True or (isinstance(newsletter, str) and newsletter in {"1", "true"})
+    return address, bool(newsletter_enabled and address and selected)
+
+
+def _matched_workers(q, pool=""):
+    return [row for row in _workers(q, pool)
+            if row.get("protocol") == job_state.PROTOCOL and row.get("app_revision") == BUILD_COMMIT]
+
+
+def _workers(q, pool=""):
+    if q is None:
+        return []
+    rows = []
+    for i, key in enumerate(q.scan_iter(match=f"dnareport:worker:{pool or 'default'}:*", count=100)):
+        if i >= 64:
+            break
+        if raw := q.get(key):
+            rows.append(json.loads(raw))
+    return rows
+
+
+def _ensure_queue_capacity(kind=None):
+    q = _queue()
+    if q is None:
+        raise HTTPException(503, "The queue is not configured.")
+    pool = "ont" if kind in {"modbam", "pod5"} else ""
+    queue_name = job_state.queue_name(pool)
+    try:
+        if BUILD_COMMIT != "unknown" and REQUIRE_MATCHED_WORKERS and not _matched_workers(q, pool):
+            raise HTTPException(503, "A compatible analysis worker is not available. Try again shortly.",
+                                headers={"Retry-After": "60"})
+        if q.llen(queue_name) >= job_state.QUEUE_MAX:
+            raise HTTPException(503, "The analysis queue is full. Try again shortly.", headers={"Retry-After": "60"})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "The analysis queue is unavailable.") from exc
+    return q, queue_name
 
 
 def _enqueue_job(r2_key: str, kind: str, n_samples: int = 1,
                  notify_email: str = "", newsletter: bool = False,
                  explain_backend: str | None = None, age=None, sex=None,
                  tissue=None, sample_id=None, reference_build=None,
-                 min_coverage=None, combined_strands=None) -> str:
-    """Push a heavy job and return its id. Shared by /enqueue (called by the
-    Cloudflare Worker) and the presigned multipart flow (where the app completes
-    the upload itself and there is no Worker in the path at all)."""
+                 min_coverage=None, combined_strands=None, *, receipt=None, upload_lease=None) -> job_state.Receipt:
     if not isinstance(kind, str) or kind not in _QUEUE_KINDS:
-        raise HTTPException(400, "unknown kind")
+        raise HTTPException(400, "Unknown upload kind.")
     file_kind = _advisory_kind(r2_key)
     if file_kind in {"modbam", "pod5"}:
         kind = file_kind
@@ -1068,249 +1105,307 @@ def _enqueue_job(r2_key: str, kind: str, n_samples: int = 1,
                                 combined_strands=combined_strands)
     q = _queue()
     if q is None:
-        raise HTTPException(status_code=503, detail="no queue backend configured")
-    job_id = uuid.uuid4().hex
+        raise HTTPException(503, "The queue is not configured.")
+    pool = "ont" if kind in {"modbam", "pod5"} else ""
+    queue_name = job_state.queue_name(pool)
+    receipt = receipt or job_state.Receipt.new()
     parsed_age, parsed_sex, person_notes = _person_inputs(age, sex)
-    job = {
-        **metadata,
-        "job_id": job_id,
-        "r2_key": r2_key,
-        "kind": kind,
-        "n_samples": n_samples,
-        "explain_backend": explain_backend,
-        "age": parsed_age,
-        "sex": parsed_sex,
-    }
+    job = {**metadata, "job_id": receipt.job_id, "protocol": job_state.PROTOCOL,
+           "r2_key": r2_key, "kind": kind, "explain_backend": explain_backend,
+           "app_revision": BUILD_COMMIT,
+           "age": parsed_age, "sex": parsed_sex}
+    if upload_lease:
+        job["upload_lease"] = upload_lease
     if person_notes:
         job["input_notes"] = person_notes
-    email = (notify_email or "").strip()
-    if email and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        job["notify_email"] = email
-        job["newsletter"] = bool(newsletter)
-    queue_name = "dnareport:jobs:ont" if kind in {"modbam", "pod5"} else "dnareport:jobs"
-    q.rpush(queue_name, json.dumps(job))
-    # When this job was accepted, so the claim link can say how long the wait has
-    # been and give up on a job that is never coming. Without it the app had no
-    # idea whether a 202 was twenty seconds old or two hours old. TTL well past
-    # the results bucket's 30-day expiry, so it never outlives what it describes.
-    with contextlib.suppress(Exception):
-        q.set(f"dnareport:queued:{job_id}", str(_time.time()), ex=40 * 86400)
-    return job_id
+    email, opted_in = _notification_intent(notify_email, newsletter)
+    if email:
+        job.update(notify_email=email, newsletter=opted_in,
+                   notify_claim=receipt.body()["claim_url"])
+    try:
+        if BUILD_COMMIT != "unknown" and REQUIRE_MATCHED_WORKERS and not _matched_workers(q, pool):
+            raise HTTPException(503, "A compatible analysis worker is not available. Try finishing again shortly.",
+                                headers={"Retry-After": "60"})
+        admitted = job_state.enqueue(q, queue_name, receipt, json.dumps(job))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503, "The analysis queue is unavailable.") from exc
+    if admitted == 0:
+        raise HTTPException(503, "The analysis queue is full. Try finishing again shortly.",
+                            headers={"Retry-After": "60"})
+    if admitted < 0:
+        raise HTTPException(409, "This upload could not be associated with a job.")
+    return receipt
+
+
+def _upload_queue():
+    q = _queue()
+    if not R2_ENDPOINT or q is None or not ALWAYS_QUEUE:
+        raise HTTPException(503, "Direct storage upload requires the analysis queue.")
+    return q
+
+
+def _upload_kind(filename, kind):
+    inferred = _advisory_kind(filename)
+    if inferred in {"modbam", "pod5", "bedmethyl"}:
+        return inferred
+    if kind is None:
+        return inferred
+    if not isinstance(kind, str) or kind not in _QUEUE_KINDS:
+        raise HTTPException(400, "Unknown upload kind.")
+    return kind
+
+
+def _init_upload(request, body, *, flow, ceiling, part_size):
+    filename = body.get("filename")
+    if not isinstance(filename, str) or len(filename) > 512 or not _extension_supported(filename):
+        raise UploadError("unsupported_format", "We do not have a parser for this kind of file",
+                          "Upload a supported genotype or methylation export.",
+                          status=415, accepted=True)
+    kind = _upload_kind(filename, body.get("kind"))
+    _body_metadata(body, kind=kind)
+    size = body.get("size")
+    if type(size) is not int or size < 1:
+        raise HTTPException(400, "The file size must be a positive integer.")
+    if size > ceiling:
+        raise UploadError("too_large", "The file exceeds the upload limit",
+                          "Use the multipart uploader for larger files when supported.", status=413)
+    q = _upload_queue()
+    storage = None
+    session = None
+    try:
+        _ensure_queue_capacity(kind)
+        prefix = R2_INLINE_PREFIX if flow == "direct" else R2_QUEUED_PREFIX
+        session = upload_sessions.reserve(q, owner=_client_key(request), size=size,
+                                          key=_upload_key(prefix, filename), kind=kind,
+                                          part_size=part_size or size, flow=flow)
+        if not session:
+            raise HTTPException(429, "Too many active uploads or reserved bytes. Finish or cancel an upload first.",
+                                headers={"Retry-After": "60"})
+        storage = _r2_client()
+        session.document["upload_id"] = storage.create_multipart_upload(
+            Bucket=R2_INCOMING_BUCKET, Key=session.document["key"])["UploadId"]
+        session.save(q)
+        return storage, session
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if session:
+            if storage and session.document.get("upload_id"):
+                with contextlib.suppress(Exception):
+                    storage.abort_multipart_upload(**_multipart_args(session))
+            with contextlib.suppress(Exception):
+                session.release(q, forget=True)
+        logging.getLogger(__name__).warning("Upload initialization failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "Could not start storage upload. Try again shortly.") from exc
+
+
+def _multipart_args(session):
+    return {"Bucket": R2_INCOMING_BUCKET, "Key": session.document["key"],
+            "UploadId": session.document["upload_id"]}
+
+
+def _sign_parts(storage, session, parts):
+    if (not isinstance(parts, list) or not 1 <= len(parts) <= 100
+            or any(type(n) is not int for n in parts)):
+        raise HTTPException(400, "Supply between 1 and 100 integer part numbers.")
+    try:
+        lengths = {n: session.part_length(n) for n in parts}
+    except ValueError as exc:
+        raise HTTPException(400, "A part is outside the declared file.") from exc
+    # Browsers attach Content-Length from the Blob. The signature binds that
+    # exact length, so a signed operation cannot consume more bytes than reserved.
+    return {str(n): storage.generate_presigned_url(
+        "upload_part", Params={**_multipart_args(session), "PartNumber": n,
+                               "ContentLength": length}, ExpiresIn=900)
+            for n, length in lengths.items()}
+
+
+def _session(request, body, flow):
+    q = _upload_queue()
+    try:
+        found = upload_sessions.load(q, body.get("session_id"), request.headers.get("X-Upload-Token"))
+    except Exception as exc:
+        raise HTTPException(503, "Upload state is temporarily unavailable.") from exc
+    if not found or found.document["flow"] != flow:
+        raise HTTPException(404, "This upload session is expired or could not be found.")
+    _require_native_worker(found.document["kind"])
+    return q, found
+
+
+def _public_session(session):
+    return {"session_id": session.id, "upload_token": session.token,
+            "part_size": session.document["part_size"], "expires": session.document["expires"]}
+
+
+@app.post("/upload/sign")
+async def upload_sign(request: Request):
+    _rate_limit(_client_key(request))
+    body = await _json_body(request)
+    def create():
+        storage, session = _init_upload(request, body, flow="direct", ceiling=INLINE_R2_MAX, part_size=None)
+        return {**_public_session(session), "url": _sign_parts(storage, session, [1])["1"],
+                "expires_in": 900}
+    return await run_in_threadpool(create)
 
 
 @app.post("/upload/multipart/create")
 async def multipart_create(request: Request):
-    """Begin a presigned multipart upload for a heavy file.
-
-    The parts used to be PUT to the Cloudflare Worker, which streamed each into
-    R2. That put every byte of a whole genome through the zone, where the edge
-    inspects request bodies and refuses what it cannot parse — so a compressed
-    genome could not be uploaded at all, by any route. Here the browser talks to
-    R2 directly and the front door only ever sees small JSON.
-
-    The key is minted here and never taken from the caller.
-    """
     _rate_limit(_client_key(request))
     body = await _json_body(request)
-    filename = str(body.get("filename") or "upload")
-    _body_metadata(body, kind=_advisory_kind(filename))
-    if not _extension_supported(filename):
-        raise UploadError(
-            "unsupported_format", "We do not have a parser for this kind of file",
-            f"Nothing in this analyser reads {os.path.splitext(filename)[1] or 'that'} files.",
-            hint="Checked before the upload rather than after it.",
-            status=415, accepted=True)
-    if not R2_ENDPOINT:
-        raise HTTPException(status_code=503, detail="object store not configured")
-    try:
-        size = int(body.get("size") or 0)
-    except (TypeError, ValueError):
-        size = 0
-    if size > MULTIPART_MAX:
-        raise UploadError(
-            "too_large", "That file is larger than we accept",
-            f"This upload is {size / (1024**3):.1f} GB; the ceiling is "
-            f"{MULTIPART_MAX // (1024**3)} GB.",
-            hint="If this is a whole-genome BAM, a VCF of the same sample is "
-                 "far smaller and is what the analysis actually reads.",
-            status=413)
-
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(filename))[:120] or "upload"
-    key = f"{R2_QUEUED_PREFIX}{uuid.uuid4().hex}/{safe}"
-    mp = _r2_client().create_multipart_upload(Bucket=R2_INCOMING_BUCKET, Key=key)
-    return {"key": key, "uploadId": mp["UploadId"], "part_size": R2_PART_SIZE}
+    _, session = await run_in_threadpool(_init_upload, request, body, flow="multipart",
+                                         ceiling=MULTIPART_MAX, part_size=R2_PART_SIZE)
+    return _public_session(session)
 
 
 @app.post("/upload/multipart/sign")
 async def multipart_sign(request: Request):
-    """Presigned PUT URLs for a batch of part numbers.
-
-    Signed in batches rather than all at once so a multi-gigabyte upload does not
-    mint hundreds of URLs up front, all expiring on the same clock while the
-    early parts are still going up.
-    """
     _rate_limit(_client_key(request))
     body = await _json_body(request)
-    key, upload_id = str(body.get("key") or ""), str(body.get("uploadId") or "")
-    _require_own_key(key)
-    _require_native_worker(_advisory_kind(key))
-    parts = body.get("parts") or []
-    if not isinstance(parts, list) or not parts or len(parts) > 100:
-        raise HTTPException(status_code=400, detail="parts must be 1-100 numbers")
-    s3 = _r2_client()
-    urls = {}
-    for n in parts:
-        n = int(n)
-        if n < 1 or n > 10000:
-            raise HTTPException(status_code=400, detail="bad part number")
-        urls[str(n)] = s3.generate_presigned_url(
-            "upload_part",
-            Params={"Bucket": R2_INCOMING_BUCKET, "Key": key,
-                    "UploadId": upload_id, "PartNumber": n},
-            ExpiresIn=3600)
-    return {"urls": urls}
+    def sign():
+        q, session = _session(request, body, "multipart")
+        if job_state.state(q, session.receipt.job_id):
+            raise HTTPException(409, "This upload already has an analysis job.")
+        return {"urls": _sign_parts(_r2_client(), session, body.get("parts")), "expires_in": 900}
+    return await run_in_threadpool(sign)
+
+
+def _uploaded_parts(storage, session):
+    parts = {}
+    marker = None
+    while True:
+        args = _multipart_args(session)
+        if marker is not None:
+            args["PartNumberMarker"] = marker
+        page = storage.list_parts(**args)
+        for part in page.get("Parts", ()):
+            n = part["PartNumber"]
+            try:
+                good = part["Size"] == session.part_length(n)
+            except ValueError:
+                good = False
+            if good:
+                parts[n] = part["ETag"]
+        if not page.get("IsTruncated"):
+            return parts
+        following = page.get("NextPartNumberMarker")
+        if following is None or following == marker:
+            raise ResultUnavailable("Invalid part listing.")
+        marker = following
+
+
+@app.post("/upload/multipart/status")
+async def multipart_status(request: Request):
+    _rate_limit(_client_key(request))
+    body = await _json_body(request)
+    def status():
+        q, session = _session(request, body, "multipart")
+        try:
+            if job_state.state(q, session.receipt.job_id):
+                return session.receipt.body()
+            storage = _r2_client()
+            if _completed_length(storage, session) == session.document["size"]:
+                return {"parts": [], "status": "uploaded"}
+            return {"parts": sorted(_uploaded_parts(storage, session)), "status": "uploading"}
+        except Exception as exc:
+            raise HTTPException(503, "Could not check storage progress. Keep the session and try again.") from exc
+    return await run_in_threadpool(status)
+
+
+def _completed_length(storage, session):
+    try:
+        info = storage.head_object(Bucket=R2_INCOMING_BUCKET, Key=session.document["key"])
+        return info["ContentLength"]
+    except Exception as exc:
+        if _object_missing(exc):
+            return None
+        raise
+
+
+def _finalize_upload(request, body, flow, explain_backend=None):
+    q, session = _session(request, body, flow)
+    receipt = session.receipt
+    try:
+        with q.lock(session.store_key + ":lock", timeout=120, blocking_timeout=2):
+            session = upload_sessions.load(q, session.id, session.token)
+            if session is None:
+                raise HTTPException(404, "This upload session is expired or could not be found.")
+            if job_state.state(q, receipt.job_id):
+                return receipt
+            kind = session.document["kind"]
+            metadata = _body_metadata(body, kind=kind)
+            notify_email, newsletter = _notification_intent(body.get("notify_email"), body.get("newsletter"))
+            storage = _r2_client()
+            size = _completed_length(storage, session)
+            if size is None:
+                parts = _uploaded_parts(storage, session)
+                if len(parts) != session.count:
+                    raise HTTPException(409, "The file is not fully uploaded. Resume the remaining parts first.")
+                storage.complete_multipart_upload(
+                    **_multipart_args(session),
+                    MultipartUpload={"Parts": [{"PartNumber": n, "ETag": parts[n]} for n in sorted(parts)]})
+                size = _completed_length(storage, session)
+            if size != session.document["size"]:
+                if size is None:
+                    raise HTTPException(503, "Storage has not confirmed the completed upload. Try finishing again.")
+                storage.delete_object(Bucket=R2_INCOMING_BUCKET, Key=session.document["key"])
+                session.release(q, forget=True)
+                raise HTTPException(413, "The completed file does not match the reserved size.")
+            result = _enqueue_job(session.document["key"], kind, notify_email=notify_email,
+                                  newsletter=newsletter, explain_backend=explain_backend,
+                                  receipt=receipt, upload_lease=session.document["lease"], **metadata)
+            return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Upload finalization unavailable (%s)", type(exc).__name__)
+        raise HTTPException(503, "Could not finish the upload. Keep this session and try again.",
+                            headers={"Retry-After": "5"}) from exc
 
 
 @app.post("/upload/multipart/complete")
 async def multipart_complete(request: Request):
-    """Finish the upload, verify what actually landed, then enqueue.
-
-    This is the checkpoint. Everything before it was asserted by the client: the
-    size at create time was a number it supplied, and nothing stopped it sending
-    something else. So the object is HEADed here and enqueued only if what is
-    really in the bucket is within bounds — otherwise it is deleted and refused.
-    """
     _rate_limit(_client_key(request))
     body = await _json_body(request)
-    kind = str(body.get("kind") or "")
-    metadata = _body_metadata(body, kind=kind)
-    key, upload_id = str(body.get("key") or ""), str(body.get("uploadId") or "")
-    _require_own_key(key)
-    _require_native_worker(_advisory_kind(key))
-    parts = body.get("parts") or []
-    if not isinstance(parts, list) or not parts:
-        raise HTTPException(status_code=400, detail="no parts")
-    if not R2_ENDPOINT:
-        raise HTTPException(status_code=503, detail="object store not configured")
+    return _queued_response(await run_in_threadpool(_finalize_upload, request, body, "multipart"))
 
-    s3 = _r2_client()
-    s3.complete_multipart_upload(
-        Bucket=R2_INCOMING_BUCKET, Key=key, UploadId=upload_id,
-        MultipartUpload={"Parts": [{"PartNumber": int(p["partNumber"]),
-                                    "ETag": str(p["etag"])} for p in parts]})
-    try:
-        head = s3.head_object(Bucket=R2_INCOMING_BUCKET, Key=key)
-    except Exception:
-        raise HTTPException(status_code=404, detail="upload not found after completion")
-    if head.get("ContentLength", 0) > MULTIPART_MAX:
-        s3.delete_object(Bucket=R2_INCOMING_BUCKET, Key=key)
-        raise UploadError("too_large", "That file is larger than we accept",
-                          "The completed object exceeds the upload ceiling.",
-                          hint="Nothing was analysed.", status=413)
 
-    kind = str(body.get("kind") or "")
-    if kind not in _QUEUE_KINDS:
-        s3.delete_object(Bucket=R2_INCOMING_BUCKET, Key=key)
-        raise HTTPException(status_code=400, detail="unknown kind")
-    job_id = _enqueue_job(
-        key,
-        kind,
-        int(body.get("n_samples") or 1),
-        str(body.get("notify_email") or ""),
-        bool(body.get("newsletter")),
-        **metadata,
-    )
-    return {"job_id": job_id, "status": "queued", "r2_key": key}
+@app.post("/upload/multipart/cancel")
+async def multipart_cancel(request: Request):
+    _rate_limit(_client_key(request))
+    body = await _json_body(request)
+    def cancel():
+        q, session = _session(request, body, "multipart")
+        try:
+            with q.lock(session.store_key + ":lock", timeout=120, blocking_timeout=2):
+                session = upload_sessions.load(q, session.id, session.token)
+                if session is None:
+                    return Response(status_code=204)
+                if job_state.state(q, session.receipt.job_id):
+                    raise HTTPException(409, "This upload already has an analysis job.")
+                storage = _r2_client()
+                try:
+                    storage.abort_multipart_upload(**_multipart_args(session))
+                except Exception as exc:
+                    if not _object_missing(exc):
+                        raise
+                storage.delete_object(Bucket=R2_INCOMING_BUCKET, Key=session.document["key"])
+                session.release(q, forget=True)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(503, "Cancellation could not be confirmed. Try again.") from exc
+        return Response(status_code=204)
+    return await run_in_threadpool(cancel)
 
 
 @app.post("/analyze/r2")
-async def analyze_r2(
-    request: Request,
-    explain: str = "",
-    x_api_key: str = Header(default=""),
-    api_key: str = "",
-):
-    """Analyse an object the browser just PUT to R2, and answer with the report.
-
-    With a queue configured this hands the object to a worker and answers with a
-    claim link (see ALWAYS_QUEUE). Without one it analyses inline and returns the
-    report in this response: same detection, same renderer as /analyze, the only
-    difference being where the bytes came from.
-
-    Deletion of the uploaded object differs between the two, and both honour the
-    promise the reports make. Inline, it is deleted as soon as it has been read,
-    whatever the outcome — an object left behind after a failed parse would quietly
-    break that. Queued, it MUST survive this request because the worker pulls it
-    from R2 itself; the worker deletes it when the job finishes, either way.
-    """
-    _count("route:/analyze/r2")
+async def analyze_r2(request: Request, explain: str = "", x_api_key: str = Header(default="")):
     _rate_limit(_client_key(request))
     body = await _json_body(request)
-    key = str(body.get("key") or "")
-    kind = _advisory_kind(key)
-    metadata = _body_metadata(body, kind=kind)
-
-    # only keys this service minted: our prefix, and no traversal out of it
-    if not key.startswith(R2_INLINE_PREFIX) or ".." in key:
-        raise HTTPException(status_code=400, detail="unknown object")
-    if not R2_ENDPOINT:
-        raise HTTPException(status_code=503, detail="object store not configured")
-
-    s3 = _r2_client()
-    try:
-        head = s3.head_object(Bucket=R2_INCOMING_BUCKET, Key=key)
-    except Exception:
-        raise HTTPException(status_code=404, detail="upload not found")
-    # trust the object, not the caller's earlier claim about it: the size was
-    # checked at signing time against a number the client supplied, and nothing
-    # stopped it PUTting something else.
-    if head.get("ContentLength", 0) > INLINE_R2_MAX:
-        s3.delete_object(Bucket=R2_INCOMING_BUCKET, Key=key)
-        raise UploadError(
-            "needs_large_file_upload", "That file goes through the large-file upload",
-            "The uploaded object is larger than the instant path accepts.",
-            hint="Use the large-file upload instead.", status=413)
-
-    # Hand it to a worker rather than analysing it here. The object stays where it
-    # is — the worker pulls it from R2 itself and deletes it when done — so this
-    # must NOT fall through to the cleanup below.
-    if _queue_is_usable():
-        backend = _requested_explain_backend(explain, x_api_key, api_key)
-        job_id = _enqueue_job(
-            key,
-            kind,
-            explain_backend=backend,
-            **metadata,
-        )
-        return _queued_response(job_id)
-
-    scratch = tempfile.mkdtemp(prefix="dnr-r2-")
-    local = os.path.join(scratch, os.path.basename(key))
-    try:
-        # same concurrency cap as /analyze — this path runs the identical
-        # analysis, so leaving it uncapped would move the overload sideways
-        # rather than prevent it
-        with _inflight:
-            s3.download_file(R2_INCOMING_BUCKET, key, local)
-            # returns (path, note) — a ZIP is unpacked to its genotype member, a
-            # .gz is passed through because detect and the parsers read gzip
-            # directly
-            display = os.path.basename(key)
-            local, unwrapped = unwrap_archive(local, scratch)
-            if unwrapped:
-                display = os.path.basename(local)
-            # off the event loop, for the same reason as /analyze above
-            return await run_in_threadpool(_run_and_respond, local,
-                                           metadata.get("tissue"), filename=display,
-                                           **{k: v for k, v in metadata.items() if k != "tissue"})
-    finally:
-        # the object goes whether or not the analysis worked
-        try:
-            s3.delete_object(Bucket=R2_INCOMING_BUCKET, Key=key)
-        except Exception as exc:
-            print(f"R2 inline cleanup FAILED for {key}: {type(exc).__name__}: {exc}",
-                  file=sys.stderr, flush=True)
-        shutil.rmtree(scratch, ignore_errors=True)
+    backend = _requested_explain_backend(explain, x_api_key)
+    return _queued_response(await run_in_threadpool(_finalize_upload, request, body, "direct", backend))
 
 
 @app.get("/health")
@@ -1321,14 +1416,21 @@ def health():
     grepping a rendered report for markers."""
     from .reference_demo import directory, ready
     reference_demos = ["hg002"] if ready(directory(RESULT_DIR)) else []
-    return {"status": "ok", "version": __version__, "commit": BUILD_COMMIT,
+    compatible = None
+    if REQUIRE_MATCHED_WORKERS:
+        try:
+            compatible = bool(_matched_workers(_queue()))
+        except Exception:
+            compatible = False
+    return {"status": "ok", "job_protocol": job_state.PROTOCOL, "version": __version__, "commit": BUILD_COMMIT,
             "built": BUILD_TIME, "queue": queue_enabled(),
             "json_api": bool(API_KEYS), "demos": sorted(list(_DEMOS) + ["combined", "nanopore", "ai"] + reference_demos),
-            "native_uploads_enabled": ONT_UPLOADS_ENABLED}
+            "native_uploads_enabled": ONT_UPLOADS_ENABLED,
+            "compatible_worker": compatible}
 
 
 @app.get("/metrics")
-def metrics(x_api_key: str = Header(default=""), api_key: str = ""):
+def metrics(x_api_key: str = Header(default="")):
     """Counters, for answering 'is someone hammering us' without SSH.
 
     Key-gated rather than public: the per-tenant counts say who our consumers
@@ -1340,39 +1442,42 @@ def metrics(x_api_key: str = Header(default=""), api_key: str = ""):
     just this process's view. Build a threshold alert on 'process' numbers and it
     will flap, because consecutive scrapes hit different workers.
     """
-    _check_api_key(x_api_key, api_key)
+    _check_api_key(x_api_key)
     counters, scope = _read_counters()
+    try:
+        q = _queue()
+        workers = {"default": _workers(q), "ont": _workers(q, "ont")}
+    except Exception:
+        workers = None
     return {"scope": scope,
             "uptime_s": round(_time.time() - _STARTED, 1),
             "inflight": _inflight.count,
             "inflight_limit": _inflight.limit,
             "rate_max": _RATE_MAX,
             "rate_window_s": _RATE_WINDOW,
-            "counters": counters}
+            "counters": counters, "workers": workers}
 
 
 @app.get("/api/openapi.json")
-def api_openapi(x_api_key: str = Header(default=""), api_key: str = ""):
+def api_openapi(x_api_key: str = Header(default="")):
     """OpenAPI schema for the JSON API — key-gated (the API itself is key-gated,
     so its docs are too). Rate-limited like any JSON request."""
-    _check_api_key(x_api_key, api_key)
+    _check_api_key(x_api_key)
     from fastapi.openapi.utils import get_openapi
     return JSONResponse(get_openapi(title="DNA-Report API", version="1.0",
                                     description="Content-negotiated JSON API. Send "
                                     "Accept: application/json or ?format=json with a "
-                                    "valid X-API-Key (or ?api_key=) to /analyze, "
+                                    "valid X-API-Key to /analyze, "
                                     "/demo/{kind}, /demo/combined.",
                                     routes=app.routes))
 
 
 @app.get("/api/docs", response_class=HTMLResponse)
-def api_docs(x_api_key: str = Header(default=""), api_key: str = ""):
-    """Swagger UI for the JSON API, pointed at the key-gated schema. The key is
-    supplied via the ?api_key= query param so the UI can fetch the schema."""
-    _check_api_key(x_api_key, api_key)
-    from fastapi.openapi.docs import get_swagger_ui_html
-    return get_swagger_ui_html(openapi_url=f"/api/openapi.json?api_key={api_key or x_api_key}",
-                               title="DNA-Report API docs")
+def api_docs():
+    """Render the first-party API schema viewer without putting keys in URLs."""
+    if not API_KEYS:
+        _check_api_key("")
+    return HTMLResponse(pages.api_docs_page())
 
 
 @app.post("/analyze")
@@ -1384,7 +1489,7 @@ async def analyze_inline(request: Request,
                          notify_email: str = Form(default=""),
                          newsletter: str = Form(default=""),
                          format: str = "", accept: str = Header(default=""),
-                         x_api_key: str = Header(default=""), api_key: str = ""):
+                         x_api_key: str = Header(default="")):
     """Small inline uploads only. Returns HTML by default, or JSON (key-guarded)
     when the client sends Accept: application/json or ?format=json.
 
@@ -1403,6 +1508,8 @@ async def analyze_inline(request: Request,
     # already spent the resource the guard exists to protect.
     with _inflight:
         display = os.path.basename(file.filename or "upload")
+        if display in {"", ".", ".."}:
+            raise HTTPException(400, "A file name is required.")
         _require_native_worker(_advisory_kind(display))
         scratch = tempfile.mkdtemp(prefix="dnr-web-")
         # The scratch dir holds the caller's raw genotype data and MUST NOT outlive
@@ -1416,54 +1523,33 @@ async def analyze_inline(request: Request,
             local = os.path.join(scratch, display)
             await stream_to_disk(file, local)
 
-            local, unwrapped = unwrap_archive(local, scratch)
-            if unwrapped:
-                display = os.path.basename(local)
+            want_json = _wants_json(accept, format)
+            if _queue_is_usable() and not want_json:
+                kind = _advisory_kind(display)
+                if kind == "array_genotype" and display.lower().endswith((".txt", ".csv", ".tsv")):
+                    def identify():
+                        with prepare_upload(local, scratch, expanded_limit=MAX_UPLOAD_BYTES) as info:
+                            return info[1].value
+                    kind = await run_in_threadpool(identify)
+                metadata = _upload_metadata(kind=kind, tissue=tissue, age=age, sex=sex,
+                                            sample_id=sample_id, reference_build=reference_build,
+                                            min_coverage=min_coverage, combined_strands=combined_strands)
+                key = _upload_key(R2_QUEUED_PREFIX, display)
+                _notification_intent(notify_email, newsletter)
+                def accept_file():
+                    _ensure_queue_capacity(kind)
+                    storage = _r2_client()
+                    storage.upload_file(local, R2_INCOMING_BUCKET, key)
+                    # Do not destroy the object on an ambiguous Redis response.
+                    # Lifecycle expiry sweeps a confirmed or suspected orphan.
+                    return _enqueue_job(key, kind, 1, notify_email, newsletter, **metadata)
+                return _queued_response(await run_in_threadpool(accept_file))
 
-            kind = detect(local)
-            kind_name = kind.value if kind != InputKind.UNKNOWN else _advisory_kind(display)
-            metadata = _upload_metadata(kind=kind_name, tissue=tissue, age=age, sex=sex,
-                                        sample_id=sample_id, reference_build=reference_build,
-                                        min_coverage=min_coverage, combined_strands=combined_strands)
-
-            # Hand it to a worker rather than analysing it on the front door. The
-            # archive is unwrapped FIRST, so what reaches R2 is the genotype file
-            # itself — a worker has no unwrap step, and shipping the .zip would
-            # queue something it cannot read.
-            #
-            # A JSON caller is deliberately NOT queued. Its contract is a result in
-            # the response, and the queued path has no JSON form at all: a worker
-            # writes HTML, and /result serves HTML, so handing back a job_id would
-            # give an integration a claim link it cannot redeem. Making the JSON
-            # surface asynchronous is a real piece of work — the worker must write a
-            # JSON artefact too, /result must content-negotiate, and the published
-            # API contract changes — and it is not something to do as a side effect
-            # of changing where analysis runs. Until then JSON stays synchronous and
-            # keeps the time ceiling it already had.
-            if _queue_is_usable() and not _wants_json(accept, format):
-                key = (f"{R2_QUEUED_PREFIX}{uuid.uuid4().hex}/"
-                       f"{re.sub(r'[^A-Za-z0-9._-]', '_', display)[:120] or 'upload'}")
-                await run_in_threadpool(_r2_client().upload_file, local,
-                                        R2_INCOMING_BUCKET, key)
-                # UNBUNDLED consent, as everywhere else: an address given for
-                # delivery is never added to the newsletter unless that box was
-                # ticked too. _enqueue_job validates the address.
-                return _queued_response(_enqueue_job(
-                    key, kind_name, 1, notify_email,
-                    newsletter not in ("", "0", "false"),
-                    **metadata))
-
-            # Off the event loop. Everything below _run_and_respond is
-            # synchronous and can run for minutes on a large array, so calling
-            # it directly from this `async def` blocked the whole worker: one
-            # slow report stopped /health answering, which is why an overloaded
-            # box was indistinguishable from a dead one, and why the concurrency
-            # cap above could never be reached — nothing else got scheduled.
             return await run_in_threadpool(
-                _run_and_respond, local, tissue or None, filename=display,
-                want_json=_wants_json(accept, format),
-                x_api_key=x_api_key, key_q=api_key,
-                **{k: v for k, v in metadata.items() if k != "tissue"})
+                _bounded_inline, local, scratch, tissue=tissue or None,
+                want_json=want_json, x_api_key=x_api_key, age=age, sex=sex,
+                sample_id=sample_id, reference_build=reference_build,
+                min_coverage=min_coverage, combined_strands=combined_strands)
         except UploadError as exc:
             # name the file the user actually chose, so the refusal page can show it
             exc.filename = exc.filename if getattr(exc, "filename", "") else display
@@ -1480,20 +1566,20 @@ def enqueue(
     authorization: str = Header(default=""),
     explain: str = "",
     x_api_key: str = Header(default=""),
-    api_key: str = "",
-):
+    ):
     """Called by the R2 upload Worker (not reviewers). Push a heavy job."""
-    if not ENQUEUE_TOKEN or authorization != f"Bearer {ENQUEUE_TOKEN}":
+    if not ENQUEUE_TOKEN or not hmac.compare_digest(authorization.encode(), f"Bearer {ENQUEUE_TOKEN}".encode()):
         raise HTTPException(status_code=401, detail="bad enqueue token")
     if (not isinstance(payload.get("r2_key"), str) or not isinstance(payload.get("kind"), str)
             or payload.get("kind") not in _QUEUE_KINDS):
         raise HTTPException(400, "r2_key and a supported kind are required")
+    _require_own_key(payload["r2_key"])
     metadata = _body_metadata(payload, kind=payload["kind"])
     # Optional, UNBUNDLED consent (see the upload form): a user may give an email
     # ONLY to be notified their report is ready, and SEPARATELY opt in to the
     # newsletter. The two are independent — an email for delivery is never added
     # to a mailing list unless `newsletter` is also true. Both default off.
-    backend = _requested_explain_backend(explain, x_api_key, api_key)
+    backend = _requested_explain_backend(explain, x_api_key)
     job_id = _enqueue_job(
         payload["r2_key"],
         payload["kind"],
@@ -1503,7 +1589,7 @@ def enqueue(
         explain_backend=backend,
         **metadata,
     )
-    return {"job_id": job_id, "status": "queued"}
+    return job_id.body()
 
 
 # A queued job that has produced no report after this long is treated as never
@@ -1541,11 +1627,8 @@ def _advisory_kind(name: str) -> str:
     return "array_genotype"
 
 
-def _queued_response(job_id: str):
-    """Same shape the large-file flow already returns, so the page has one way of
-    recognising 'this became a job' regardless of which route it posted to."""
-    return JSONResponse({"job_id": job_id, "status": "queued",
-                         "claim_url": f"/result/{job_id}"})
+def _queued_response(receipt):
+    return JSONResponse(receipt.body())
 
 
 def _job_waited(job_id: str) -> float | None:
@@ -1557,8 +1640,8 @@ def _job_waited(job_id: str) -> float | None:
     try:
         raw = q.get(f"dnareport:queued:{job_id}")
         return max(0.0, _time.time() - float(raw)) if raw else None
-    except Exception:
-        return None
+    except Exception as exc:
+        raise ResultUnavailable from exc
 
 
 def _job_dead_lettered(job_id: str) -> str | None:
@@ -1602,60 +1685,156 @@ def _requested_format(fmt: str, accept: str) -> str:
     return "html"
 
 
+_STATUS = {
+    "queued": (202, "Preparing your report", "Your file is waiting for analysis."),
+    "running": (202, "Preparing your report", "Your file is being analyzed."),
+    "not_found": (404, "Report not found", "Check that you have the complete private claim link."),
+    "expired": (410, "Report access ended", "This report has expired or access was revoked."),
+    "failed": (500, "This analysis stopped", "Check your input requirements before trying again."),
+    "overdue": (504, "Analysis is taking longer than expected",
+                "Keep your private claim link. You can check again later."),
+    "unavailable": (503, "Report service temporarily unavailable",
+                    "Keep your private claim link and try again shortly."),
+    "blocked": (409, "Report unavailable in this output mode",
+                "Regenerate the report under the current output mode."),
+}
+_SAFE_FAILURES = {
+    "unrecognised_format": "The upload did not match a supported format. Try the original vendor export.",
+    "unreadable_archive": "The compressed file could not be read. Check that the export is complete.",
+    "unreadable_vcf": "The VCF header could not be read. Check that the export is complete.",
+    "vcf_without_samples": "The VCF did not contain per-sample genotype columns.",
+    "input_limit": "The input exceeds the supported analysis limits. Try a smaller file.",
+    "timeout": "The analysis exceeded its time limit. Try a smaller file.",
+}
+_REPORT_COOKIE = "dnr_report"
+
+
+def _lookup_state(job_id):
+    q = _queue()
+    return q, job_state.state(q, job_id) if q is not None else {}
+
+
+def _private_report(job_id, token, fmt):
+    def answer(status, detail=None, **extra):
+        return status, {"detail": detail or _STATUS[status][2], **extra}
+    if not job_state.JOB_ID.fullmatch(job_id):
+        return answer("not_found")
+    try:
+        q, state = _lookup_state(job_id)
+        if state:
+            if not job_state.authorized(state, token):
+                return answer("not_found")
+            phase = state["status"]
+            if phase == "revoked" or int(state["expires"]) <= _time.time():
+                return answer("expired")
+            elapsed = max(0, int(_time.time()) - int(state["created"]))
+            if phase == "failed":
+                return answer("failed", _SAFE_FAILURES.get(state.get("reason")))
+            if phase in {"queued", "running"}:
+                return (answer("overdue") if elapsed > job_state.PENDING_LIMIT
+                        else answer(phase, waited_seconds=elapsed, retry_after_seconds=15))
+        else:
+            # Legacy links remain valid only for jobs recorded by the old app.
+            # Never fall back to storage when state service is unreachable.
+            waited = _job_waited(job_id)
+            if waited is None:
+                return answer("not_found")
+            if waited >= job_state.REPORT_TTL:
+                return answer("expired")
+        body = _r2_result_html(job_id, fmt)
+        if body is not None:
+            from .output_policy import artifact_allowed
+            return ("ready", body) if artifact_allowed(body, fmt) else answer("blocked")
+        if state:
+            # Worker marked all exports as written. A missing export is an
+            # operational fault until the retention deadline, not pending.
+            return answer("unavailable")
+        if _job_dead_lettered(job_id):
+            return answer("failed")
+        if waited > job_state.PENDING_LIMIT:
+            return answer("overdue")
+        return answer("queued", waited_seconds=int(waited), retry_after_seconds=15)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Report status unavailable (%s)", type(exc).__name__)
+        return answer("unavailable")
+
+
+def _report_token(request):
+    return request.headers.get("X-Report-Token") or request.cookies.get(_REPORT_COOKIE, "")
+
+
+def _require_report_access(job_id, token):
+    if not job_state.JOB_ID.fullmatch(job_id):
+        raise HTTPException(404, "Report not found.")
+    try:
+        q, state = _lookup_state(job_id)
+    except Exception as exc:
+        raise HTTPException(503, "The report service is temporarily unavailable.") from exc
+    if not state or not job_state.authorized(state, token):
+        raise HTTPException(404, "Report not found.")
+    if state["status"] == "revoked" or int(state["expires"]) <= _time.time():
+        raise HTTPException(410, "Report access ended.")
+    return q, state
+
+
+@app.get("/claim/{job_id}", response_class=HTMLResponse)
+def claim_report(job_id: str):
+    if not job_state.JOB_ID.fullmatch(job_id):
+        raise HTTPException(404, "Report not found.")
+    return pages.claim_page(job_id)
+
+
+@app.post("/result/{job_id}/session")
+def redeem_report(job_id: str, request: Request):
+    _rate_limit("claim:" + _client_key(request))
+    token = _report_token(request)
+    _, state = _require_report_access(job_id, token)
+    response = Response(status_code=204)
+    response.set_cookie(_REPORT_COOKIE, token,
+                        max_age=max(1, int(state["expires"]) - int(_time.time())),
+                        path="/result/" + job_id, secure=True, httponly=True, samesite="strict")
+    return response
+
+
+@app.get("/result/{job_id}/link")
+def report_claim_link(job_id: str, request: Request):
+    token = _report_token(request)
+    _require_report_access(job_id, token)
+    return {"claim_url": job_state.Receipt(job_id, token).body()["claim_url"]}
+
+
+@app.delete("/result/{job_id}")
+def revoke_report(job_id: str, request: Request):
+    if (not request.headers.get("X-Report-Token") and
+            request.headers.get("Sec-Fetch-Site") != "same-origin"):
+        raise HTTPException(403, "Use the report access page or the X-Report-Token header.")
+    q, _ = _require_report_access(job_id, _report_token(request))
+    q.hset(job_state.state_key(job_id), mapping={"status": "revoked"})
+    response = Response(status_code=204)
+    response.delete_cookie(_REPORT_COOKIE, path="/result/" + job_id, secure=True,
+                           httponly=True, samesite="strict")
+    return response
+
+
 @app.get("/result/{job_id}")
-def result(job_id: str, format: str = "", accept: str = Header(default="")):
-    """Serve a finished report by its claim link. While the worker is still
-    running the job, return a friendly self-refreshing 'processing' page (HTTP
-    202) rather than a bare error — the user can bookmark this URL and come back;
-    it becomes the report the moment the worker writes it."""
-    # job_id is a hex uuid — reject anything else so this can't read arbitrary files
-    if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
-        raise HTTPException(status_code=404, detail="unknown job")
-    # worker-produced report in R2 (a worker runs off-box); then the local inline
-    # path's disk; else it's still being worked -> friendly 202 page.
-    #
-    # The claim link is the capability: a 32-hex token nobody can guess. The
-    # exports are therefore served on the same terms as the page — gating JSON
-    # behind an API key here would mean the owner of a report could read it in a
-    # browser but not with their own tools, and the point of the JSON is that
-    # someone else's agent can consume it.
+def result(job_id: str, request: Request, format: str = "", accept: str = Header(default="")):
     fmt = _requested_format(format, accept)
-    body = _r2_result_html(job_id, fmt)
-    if body is not None:
-        from .output_policy import artifact_allowed
-        if not artifact_allowed(body, fmt):
-            raise HTTPException(409, "This saved report was not generated for commercial output. Regenerate it under the current output mode.")
+    status, body = _private_report(job_id, _report_token(request), fmt)
+    if status == "ready":
         headers = {}
         if fmt != "html":
-            # A download rather than a wall of text in the browser.
             headers["Content-Disposition"] = f'attachment; filename="{job_id}.{fmt}"'
-        return Response(content=body, media_type=report_content_type(fmt),
-                        headers=headers)
-    out = os.path.join(RESULT_DIR, f"{job_id}.html")
-    if fmt == "html" and os.path.exists(out):
-        from .output_policy import artifact_allowed
-        body = Path(out).read_text()
-        if not artifact_allowed(body, fmt):
-            raise HTTPException(409, "This saved report was not generated for commercial output. Regenerate it under the current output mode.")
-        return HTMLResponse(body)
-    # No report yet. Three different situations used to be presented identically,
-    # as a 202 behind a page that refreshed for ever — so a job that had failed,
-    # a job that was lost, and a job still running were indistinguishable, and the
-    # first two never resolved.
-    error = _job_dead_lettered(job_id)
-    if error:
-        # Definitively failed. 500 because the failure is ours, and because a
-        # polling client must not read this page as a delivered report.
-        return HTMLResponse(pages.job_failed_page(job_id, error), status_code=500)
-    waited = _job_waited(job_id)
-    if waited is not None and waited > JOB_OVERDUE_SECONDS:
-        # Overdue. 504 rather than 200: we cannot confirm a failure, but this is
-        # not a result, and a script polling the link must be able to tell.
-        return HTMLResponse(pages.job_overdue_page(job_id, waited), status_code=504)
-    # Still working. Tell a programmatic caller how often to come back: without it,
-    # clients pick their own cadence, and a fast poll from one address looks enough
-    # like abuse that the managed WAF ruleset answers with a challenge — which a
-    # browser solves and a script cannot, so the claim link simply stops working
-    # for API callers. The page itself re-refreshes on the same interval.
-    return HTMLResponse(pages.waiting_page(job_id, waited), status_code=202,
-                        headers={"Retry-After": "15"})
+        elif _report_token(request):
+            body = pages.report_access_panel(body, job_id)
+        return Response(body, media_type=report_content_type(fmt), headers=headers)
+    code, title, _ = _STATUS[status]
+    headers = {"Retry-After": "15"} if code == 202 else {}
+    if fmt != "html":
+        return JSONResponse({"status": status, **body}, status_code=code, headers=headers)
+    if code == 202:
+        html = pages.waiting_page(job_id, body.get("waited_seconds"), private_claim=bool(_report_token(request)))
+        if _report_token(request):
+            html = pages.report_access_panel(html, job_id)
+    else:
+        html = pages.result_state_page(title, body["detail"])
+    return HTMLResponse(html, status_code=code, headers=headers)

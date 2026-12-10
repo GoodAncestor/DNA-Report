@@ -18,31 +18,24 @@ BED = "1\t10\t11\tm\t5\t.\t10\t11\t0,0,0\t5\t40\t2\t2\t1\t0\t0\t0\t0\n"
 
 
 @pytest.fixture
-def transport(monkeypatch):
+def transport(monkeypatch, storage, fake_queue):
     monkeypatch.setattr(web, "ONT_UPLOADS_ENABLED", True)
-    jobs, stored = [], []
-    class Queue:
-        def rpush(self, name, payload):
-            jobs.append((name, json.loads(payload)))
-        def set(self, *args, **kwargs):
-            pass
-    class Storage:
-        def head_object(self, **kwargs):
-            return {"ContentLength": 1024}
-        def complete_multipart_upload(self, **kwargs):
-            stored.append(kwargs)
-        def create_multipart_upload(self, **kwargs):
-            stored.append(kwargs)
-            return {"UploadId": "fixture-upload"}
-        def upload_file(self, *args):
-            stored.append(args)
-    monkeypatch.setattr(web, "_queue", lambda: Queue())
     monkeypatch.setattr(web, "_queue_is_usable", lambda: True)
-    monkeypatch.setattr(web, "_r2_client", lambda: Storage())
-    monkeypatch.setattr(web, "R2_ENDPOINT", "https://example.invalid")
     monkeypatch.setattr(web, "ENQUEUE_TOKEN", "fixture-only-token")
     monkeypatch.setattr(web, "_rate_limit", lambda *args: None)
-    return TestClient(web.app), jobs, stored
+    return TestClient(web.app), fake_queue, storage
+
+
+def _start_and_put(client, storage, filename, *, kind=None, direct=False):
+    intent = {"filename": filename, "size": 4, **META}
+    if kind:
+        intent["kind"] = kind
+    path = "/upload/sign" if direct else "/upload/multipart/create"
+    start = client.post(path, json=intent)
+    assert start.status_code == 200, start.text
+    storage.put_part(1, b"test")
+    ready = start.json()
+    return {"session_id": ready["session_id"], **META}, {"X-Upload-Token": ready["upload_token"]}
 
 
 def assert_meta(job):
@@ -56,87 +49,79 @@ def assert_meta(job):
 
 
 @pytest.mark.parametrize("kind,extension,queue", [
-    ("modbam", "bam", "dnareport:jobs:ont"), ("pod5", "pod5", "dnareport:jobs:ont"),
-    ("bedmethyl", "bed.gz", "dnareport:jobs")])
+    ("modbam", "bam", "dnareport:jobs:v2:ont"), ("pod5", "pod5", "dnareport:jobs:v2:ont"),
+    ("bedmethyl", "bed.gz", "dnareport:jobs:v2")])
 def test_multipart_complete_routes_and_preserves_metadata(transport, kind, extension, queue):
     client, jobs, stored = transport
-    response = client.post("/upload/multipart/complete", json={
-        "key": web.R2_QUEUED_PREFIX + "fixture/sample." + extension,
-        "uploadId": "fixture-upload", "parts": [{"partNumber": 1, "etag": "fixture-etag"}],
-        "kind": kind, **META})
+    body, headers = _start_and_put(client, stored, "sample." + extension, kind=kind)
+    response = client.post("/upload/multipart/complete", json=body, headers=headers)
     assert response.status_code == 200, response.text
-    assert jobs[0][0] == queue
-    assert_meta(jobs[0][1])
-    assert stored
+    assert_meta(json.loads(jobs.lindex(queue, 0)))
+    assert stored.completions == 1
 
 
 def test_multipart_metadata_is_checked_before_storage_mutation(transport):
     client, jobs, stored = transport
-    response = client.post("/upload/multipart/create", json={"filename": "calls.bed", "size": 100})
-    assert response.status_code == 400
-    assert "reference" in response.text
-    response = client.post("/upload/multipart/create", json={"filename": "sample.pod5", "size": 100})
-    assert response.status_code == 400
-    assert "label" in response.text
-    assert stored == jobs == []
+    for filename, expected in (("calls.bed","reference"), ("sample.pod5","label")):
+        response = client.post("/upload/multipart/create", json={"filename":filename,"size":100})
+        assert response.status_code == 400 and expected in response.text
+    assert not stored.keys and not jobs.llen("dnareport:jobs:v2:ont")
 
 
 def test_raw_signal_is_an_accepted_upload(transport):
     client, jobs, stored = transport
-    response = client.post("/upload/multipart/create", json={"filename": "sample.pod5", "size": 100, **META})
+    response = client.post("/upload/multipart/create", json={"filename":"sample.pod5","size":100,**META})
     assert response.status_code == 200, response.text
-    assert web._extension_supported("sample.pod5")
-    assert web._advisory_kind("sample.pod5") == "pod5"
-    assert stored and not jobs
+    assert stored.keys and not jobs.llen("dnareport:jobs:v2:ont")
 
 
 def test_direct_storage_route_preserves_metadata_and_routes_ont(transport):
-    client, jobs, _ = transport
-    response = client.post("/analyze/r2", json={"key": web.R2_INLINE_PREFIX + "fixture/sample.modbam", **META})
+    client, jobs, stored = transport
+    body, headers = _start_and_put(client, stored, "sample.modbam", direct=True)
+    response = client.post("/analyze/r2", json=body, headers=headers)
     assert response.status_code == 200, response.text
-    assert jobs[0][0] == "dnareport:jobs:ont"
-    assert_meta(jobs[0][1])
+    assert_meta(json.loads(jobs.lindex("dnareport:jobs:v2:ont", 0)))
 
 
 def test_bedmethyl_post_is_queued_with_metadata(transport):
     client, jobs, _ = transport
-    response = client.post("/analyze", files={"file": ("calls.bed", BED)},
-                           data={**META, "combined_strands": "true"})
+    response = client.post("/analyze", files={"file":("calls.bed", BED)},
+                           data={**META, "combined_strands":"true"})
     assert response.status_code == 200, response.text
-    assert jobs[0][0] == "dnareport:jobs"
-    assert jobs[0][1]["kind"] == "bedmethyl"
-    assert_meta(jobs[0][1])
+    job = json.loads(jobs.lindex("dnareport:jobs:v2", 0))
+    assert job["kind"] == "bedmethyl"
+    assert_meta(job)
 
 
 def test_detected_bedmethyl_requires_build_even_with_table_extension(transport):
     client, jobs, stored = transport
-    response = client.post("/analyze", files={"file": ("calls.tsv", BED)})
+    response = client.post("/analyze", files={"file":("calls.tsv", BED)})
     assert response.status_code == 400
-    assert jobs == stored == []
+    assert not jobs.llen("dnareport:jobs:v2") and not stored.objects
 
 
 def test_worker_enqueue_preserves_metadata_and_cannot_misroute_bam(transport):
     client, jobs, _ = transport
-    response = client.post("/enqueue", headers={"Authorization": "Bearer fixture-only-token"},
-                           json={"r2_key": "queued/fixture/sample.bam", "kind": "beta_matrix", **META})
+    response = client.post("/enqueue", headers={"Authorization":"Bearer fixture-only-token"},
+                           json={"r2_key":"incoming/fixture/sample.bam", "kind":"beta_matrix", **META})
     assert response.status_code == 200, response.text
-    assert jobs[0][0] == "dnareport:jobs:ont"
-    assert jobs[0][1]["kind"] == "modbam"
-    assert_meta(jobs[0][1])
+    job = json.loads(jobs.lindex("dnareport:jobs:v2:ont", 0))
+    assert job["kind"] == "modbam"
+    assert_meta(job)
 
 
 @pytest.mark.parametrize("invalid", [
-    {"sample_id": "../sample"}, {"sample_id": ["sample"]}, {"min_coverage": "-1"},
-    {"min_coverage": True}, {"combined_strands": "perhaps"}, {"reference_build": "hg19"},
-    {"reference_fasta": "/data/reference.fa"}, {"nanopore_config": {"model": "any"}},
-    {"tissue": "/data/sample"}, {"kind": []},
+    {"sample_id":"../sample"}, {"sample_id":["sample"]}, {"min_coverage":"-1"},
+    {"min_coverage":True}, {"min_coverage":1001}, {"combined_strands":"perhaps"},
+    {"reference_build":"hg19"}, {"reference_fasta":"/data/reference.fa"},
+    {"nanopore_config":{"model":"any"}}, {"tissue":"/data/sample"}, {"kind":[]},
 ])
 def test_invalid_or_server_owned_metadata_never_reaches_queue(transport, invalid):
     client, jobs, _ = transport
-    response = client.post("/enqueue", headers={"Authorization": "Bearer fixture-only-token"},
-                           json={"r2_key": "queued/fixture/sample.bam", "kind": "modbam", **META, **invalid})
+    response = client.post("/enqueue", headers={"Authorization":"Bearer fixture-only-token"},
+                           json={"r2_key":"incoming/fixture/sample.bam","kind":"modbam",**META,**invalid})
     assert response.status_code == 400, response.text
-    assert jobs == []
+    assert not jobs.llen("dnareport:jobs:v2:ont")
 
 
 def test_inline_path_forwards_optional_metadata(monkeypatch, tmp_path):
@@ -163,31 +148,35 @@ def _js_functions(*names):
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node unavailable")
 def test_browser_multipart_sends_every_metadata_field():
-    js = _js_functions("uploadMetadata", "largeUpload", "jsonOrThrow")
+    js = _js_functions("uploadMetadata", "notificationFields", "largeUpload")
     program = """
 const elements={sample_id:{value:'sample-01'},reference_build:{value:'GRCh38'},
- min_coverage:{value:'12'},combined_strands:{checked:true},notify_email:{value:''},newsletter:{checked:false}};
+ min_coverage:{value:'12'},combined_strands:{checked:true},notify_email:{value:'reader@example.invalid'},
+ newsletter:{checked:true}};
 const document={getElementById:key=>elements[key]};
 const tissue={value:'saliva'},ageIn={value:'42'},sexIn={value:'female'},ontControls={hidden:false};
-const heavyKind=()=> 'bedmethyl',setOverlay=()=>{},R2_PART=16;
+const heavyKind=()=> 'bedmethyl',setOverlay=()=>{},fileSlot=async()=> 'slot',savedGet=()=>null,savedSet=()=>{};
+const NOTIFY_ENABLED=true,NEWSLETTER_ENABLED=true,cancelUpload=null;
+let currentSave;
 const sent=[];
-async function fetch(url,options){
- if(url==='part-url')return {ok:true,headers:{get:()=> 'etag'}};
- sent.push([url,JSON.parse(options.body)]);
- const data=url.endsWith('/create')?{key:'key',uploadId:'upload',part_size:16}:
-  url.endsWith('/sign')?{urls:{'1':'part-url'}}:{job_id:'job'};
- return {ok:true,json:async()=>data};
+async function fetch(){return {ok:true};}
+async function storagePost(path,body){
+ sent.push([path,body]);
+ return path==='create'?{session_id:'fixture',part_size:16}:
+  path==='sign'?{urls:{'1':'part-url'}}:{claim_url:'/claim/id#secret'};
 }
-""" + js + "\nlargeUpload({name:'calls.bed',size:3,slice:()=> 'part'}).then(()=>console.log(JSON.stringify(sent)));"
+""" + js + "\nlargeUpload({name:'calls.bed',size:3,slice:()=> new Blob(['part'])}).then(()=>console.log(JSON.stringify(sent)));"
     result = subprocess.run(["node", "-e", program], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     bodies = dict(json.loads(result.stdout))
-    for route in ("/upload/multipart/create", "/upload/multipart/complete"):
+    for route in ("create", "complete"):
         body = bodies[route]
         assert body["sample_id"] == "sample-01"
         assert body["tissue"] == "saliva" and body["age"] == "42" and body["sex"] == "female"
         assert body["reference_build"] == "GRCh38"
         assert body["min_coverage"] == "12" and body["combined_strands"] is True
+    assert bodies["complete"]["newsletter"] is True
+    assert bodies["complete"]["notify_email"] == "reader@example.invalid"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node unavailable")
@@ -251,20 +240,12 @@ def test_raw_upload_disabled_before_storage_or_queue(transport, monkeypatch, ext
     client, jobs, stored = transport
     monkeypatch.setattr(web, 'ONT_UPLOADS_ENABLED', False)
     payload = {'filename': 'sample.' + extension, 'size': 100, **META}
-    key = web.R2_QUEUED_PREFIX + 'fixture/sample.' + extension
-    requests = [
-        ('/upload/sign', payload),
-        ('/upload/multipart/create', payload),
-        ('/upload/multipart/sign', {'key': key, 'uploadId': 'fixture', 'parts': [1]}),
-        ('/upload/multipart/complete', {'key': key, 'uploadId': 'fixture', 'parts': [{'partNumber': 1, 'etag': 'x'}], 'kind': 'modbam', **META}),
-        ('/analyze/r2', {'key': web.R2_INLINE_PREFIX + 'fixture/sample.' + extension, **META}),
-    ]
-    for route, body in requests:
-        response = client.post(route, json=body)
+    for route in ("/upload/sign", "/upload/multipart/create"):
+        response = client.post(route, json=payload)
         assert response.status_code == 503, (route, response.text)
-        assert '/demo/nanopore' in response.text
+        assert "/demo/nanopore" in response.text
     response = client.post('/analyze', files={'file': ('sample.' + extension, b'fixture')}, data=META)
     assert response.status_code == 503
-    assert jobs == stored == []
+    assert not jobs.llen("dnareport:jobs:v2:ont") and not stored.keys
     assert client.get('/health').json()['native_uploads_enabled'] is False
     assert 'const ONT_UPLOADS_ENABLED=false;' in client.get('/').text

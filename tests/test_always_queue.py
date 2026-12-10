@@ -39,69 +39,33 @@ def test_without_a_queue_the_upload_is_still_answered_inline(monkeypatch):
     assert "text/html" in r.headers["content-type"]
 
 
-def test_with_a_queue_the_upload_becomes_a_job(monkeypatch):
-    captured = {}
-
-    def fake_enqueue(r2_key, kind, n_samples=1, notify_email="", newsletter=False):
-        captured.update(r2_key=r2_key, kind=kind, notify_email=notify_email,
-                        newsletter=newsletter)
-        return "f" * 32
-
-    class FakeS3:
-        def upload_file(self, local, bucket, key):
-            captured["uploaded"] = (bucket, key)
-
+def test_with_a_queue_the_upload_becomes_a_job(monkeypatch, storage, fake_queue):
+    import json
     monkeypatch.setattr(web, "_queue_is_usable", lambda: True)
-    monkeypatch.setattr(web, "_enqueue_job", fake_enqueue)
-    monkeypatch.setattr(web, "_r2_client", lambda: FakeS3())
-
     r = client.post("/analyze", files=_files())
-
-    assert r.status_code == 200
+    assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "queued"
-    assert body["job_id"] == "f" * 32
-    assert body["claim_url"] == "/result/" + "f" * 32
-    # the file must reach the bucket the worker pulls from, under the queued prefix
-    bucket, key = captured["uploaded"]
-    assert bucket == web.R2_INCOMING_BUCKET
-    assert key.startswith(web.R2_QUEUED_PREFIX)
-    assert captured["r2_key"] == key
+    assert body["claim_url"].startswith("/claim/" + body["job_id"] + "#")
+    job = json.loads(fake_queue.lindex("dnareport:jobs:v2", 0))
+    assert job["r2_key"].startswith(web.R2_QUEUED_PREFIX)
+    assert job["r2_key"] in storage.objects
 
 
-def test_an_opt_in_address_survives_the_handoff(monkeypatch):
-    """/analyze used to answer immediately, so it dropped these. Now it queues,
-    and dropping them would silently ignore someone who asked to be told."""
-    captured = {}
+@pytest.mark.parametrize("enabled,newsletter,expected", [(False, True, None),
+                           (True, False, False), (True, True, True)])
+def test_inline_form_notification_consent(monkeypatch, storage, fake_queue,
+                                           enabled, newsletter, expected):
+    import json
     monkeypatch.setattr(web, "_queue_is_usable", lambda: True)
-    monkeypatch.setattr(web, "_r2_client",
-                        lambda: type("S", (), {"upload_file": lambda *a: None})())
-    monkeypatch.setattr(web, "_enqueue_job",
-                        lambda k, kind, n=1, email="", nl=False:
-                        captured.update(email=email, nl=nl) or "a" * 32)
-
-    client.post("/analyze", files=_files(),
-                data={"notify_email": "someone@example.com", "newsletter": "1"})
-
-    assert captured["email"] == "someone@example.com"
-    assert captured["nl"] is True
-
-
-def test_consent_stays_unbundled(monkeypatch):
-    """An address for delivery is not a newsletter signup."""
-    captured = {}
-    monkeypatch.setattr(web, "_queue_is_usable", lambda: True)
-    monkeypatch.setattr(web, "_r2_client",
-                        lambda: type("S", (), {"upload_file": lambda *a: None})())
-    monkeypatch.setattr(web, "_enqueue_job",
-                        lambda k, kind, n=1, email="", nl=False:
-                        captured.update(email=email, nl=nl) or "a" * 32)
-
-    client.post("/analyze", files=_files(),
-                data={"notify_email": "someone@example.com"})
-
-    assert captured["email"] == "someone@example.com"
-    assert captured["nl"] is False
+    monkeypatch.setattr(web, "NOTIFY_ENABLED", enabled)
+    monkeypatch.setattr(web, "NEWSLETTER_ENABLED", enabled)
+    result = client.post("/analyze", files=_files(),
+        data={"notify_email": "someone@example.invalid", "newsletter": "1" if newsletter else "0"})
+    assert result.status_code == 200
+    job = json.loads(fake_queue.lindex("dnareport:jobs:v2", 0))
+    assert job.get("newsletter") is expected
+    assert ("notify_email" in job) is enabled
 
 
 def test_the_advisory_kind_never_claims_multi_sample():
