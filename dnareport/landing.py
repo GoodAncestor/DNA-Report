@@ -51,6 +51,7 @@ _LANDING_TEMPLATE = """<!doctype html>
  }}
 
  *{box-sizing:border-box}
+ [hidden]{display:none!important}
  html{-webkit-text-size-adjust:100%}
  body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.65 var(--sans)}
 
